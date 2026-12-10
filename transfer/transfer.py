@@ -4,7 +4,6 @@ import logging
 import os
 import re
 import time
-import uuid
 from concurrent.futures import ThreadPoolExecutor
 from functools import wraps
 from urllib.parse import unquote_plus
@@ -21,11 +20,12 @@ s3 = boto3.client("s3", config=Config(max_pool_connections=20))
 sqs = boto3.client("sqs")
 dynamodb = boto3.client("dynamodb")
 bedrock = boto3.client("bedrock-runtime", config=Config(
-    connect_timeout=10, read_timeout=600, retries={"mode": "adaptive", "max_attempts": 6},
+    connect_timeout=10, read_timeout=780, retries={"total_max_attempts": 1},
 ))
+batch_client = boto3.client("bedrock")
 
-PRICING_CLIFF_TOKENS = 100000
-REQUEST_OVERHEAD_TOKENS = 1000
+MAX_CHUNK_BYTES = 100000
+BATCH_SIZE = 100
 HIGH_COMPRESSION_RATIO = 0.15
 RUN_TTL_SECONDS = 30 * 24 * 60 * 60
 RETRYABLE_ERRORS = {
@@ -152,11 +152,6 @@ Amazon SQS does not delete a received message; the consumer must delete it after
 </example>""".replace("{NO_CONTENT}", NO_CONTENT)
 
 PROMPT_SHA256 = hashlib.sha256(SYSTEM_PROMPT.encode("utf-8")).hexdigest()
-# Claude's tokenizer emits at most one token per UTF-8 byte, so this byte budget keeps every
-# request (system prompt + cache reads/writes + chunk) under the 100,000-token price tier.
-MAX_CHUNK_BYTES = (
-    PRICING_CLIFF_TOKENS - len(SYSTEM_PROMPT.encode("utf-8")) - REQUEST_OVERHEAD_TOKENS
-)
 
 
 class RetryLater(RuntimeError):
@@ -244,33 +239,95 @@ def transfer(manifest_key, manifest_version=None):
     if manifest is None:
         logger.info("Skipping superseded manifest %s", manifest_key)
         return {"manifest_key": manifest_key, "status": "superseded"}
-    chunks = manifest["chunks"]
-    pending = [chunk for chunk, done in zip(chunks, analyses(chunks)) if done is None]
-    run = uuid.uuid4().hex
-    dynamodb.put_item(TableName=os.environ["TRACKING_TABLE"], Item={
-        "pk": {"S": run}, "sk": {"S": "RUN"},
-        "expected": {"N": str(len(pending))}, "done": {"N": "0"},
-        "manifest_key": {"S": manifest_key}, "manifest_version": {"S": version},
-        "expires": {"N": str(int(time.time()) + RUN_TTL_SECONDS)},
-    })
-    if not pending:
+    with coordination.locked(coordination.source_id(manifest["source_key"])):
+        manifest, version = current_manifest(manifest_key, version)
+        if manifest is None:
+            return {"manifest_key": manifest_key, "status": "superseded"}
+        chunks = manifest["chunks"]
+        run = hashlib.sha256(
+            f"{manifest_key}\n{version}\n{PROMPT_SHA256}\n{os.environ['MODEL_ID']}".encode()
+        ).hexdigest()
+        route_key = f"routes/{run}.json"
+        try:
+            body = s3.get_object(Bucket=os.environ["BATCH_BUCKET"], Key=route_key)["Body"]
+        except ClientError as error:
+            if not missing(error):
+                raise
+            pending = [chunk for chunk, done in zip(chunks, analyses(chunks)) if done is None]
+            s3.put_object(
+                Bucket=os.environ["BATCH_BUCKET"], Key=route_key,
+                Body=json.dumps({"created": int(time.time()), "chunks": pending}).encode(),
+                ContentType="application/json",
+            )
+        else:
+            try:
+                route = json.loads(body.read())
+            finally:
+                body.close()
+            pending = route["chunks"]
+            if not pending or all(result is not None for result in analyses(pending)):
+                send_verify(manifest_key, version)
+                return {
+                    "manifest_key": manifest_key, "manifest_version": version, "run": run,
+                    "chunks": len(chunks), "queued": 0, "skipped": len(chunks),
+                    "batch": 0, "flex": 0,
+                }
+            state = dynamodb.get_item(
+                TableName=os.environ["TRACKING_TABLE"],
+                Key={"pk": {"S": run}, "sk": {"S": "RUN"}}, ConsistentRead=True,
+            ).get("Item")
+            if not state and int(time.time()) - route["created"] >= RUN_TTL_SECONDS:
+                raise RuntimeError(f"Tracking state expired for {manifest_key}; recovery requires a new manifest")
+        try:
+            dynamodb.put_item(TableName=os.environ["TRACKING_TABLE"], Item={
+                "pk": {"S": run}, "sk": {"S": "RUN"},
+                "expected": {"N": str(len(pending))}, "done": {"N": "0"},
+                "manifest_key": {"S": manifest_key}, "manifest_version": {"S": version},
+                "expires": {"N": str(int(time.time()) + RUN_TTL_SECONDS)},
+            }, ConditionExpression="attribute_not_exists(pk)")
+        except ClientError as error:
+            if error.response["Error"]["Code"] != "ConditionalCheckFailedException":
+                raise
+    if not pending or all(result is not None for result in analyses(pending)):
         send_verify(manifest_key, version)
-    for offset in range(0, len(pending), 10):
+        return {
+            "manifest_key": manifest_key, "manifest_version": version, "run": run,
+            "chunks": len(chunks), "queued": 0, "skipped": len(chunks), "batch": 0, "flex": 0,
+        }
+    batch_count = len(pending) // BATCH_SIZE * BATCH_SIZE
+    if batch_count:
+        state = dynamodb.get_item(
+            TableName=os.environ["TRACKING_TABLE"],
+            Key={"pk": {"S": run}, "sk": {"S": "RUN"}}, ConsistentRead=True,
+        ).get("Item")
+        if not state or int(state["expires"]["N"]) <= int(time.time()) + 48 * 60 * 60:
+            raise RuntimeError(f"Tracking state expires too soon for batch processing: {manifest_key}")
+    for offset in range(0, batch_count, BATCH_SIZE):
+        sqs.send_message(
+            QueueUrl=os.environ["BATCH_QUEUE_URL"],
+            MessageBody=json.dumps({
+                "run": run, "manifest_key": manifest_key, "manifest_version": version,
+                "chunks": pending[offset:offset + BATCH_SIZE], "offset": offset,
+            }),
+        )
+    flex = pending[batch_count:]
+    for offset in range(0, len(flex), 10):
         entries = [{
             "Id": str(index),
             "MessageBody": json.dumps({
                 "run": run, "manifest_key": manifest_key, "manifest_version": version,
                 "chunk": {key: chunk[key] for key in ("key", "version_id", "sha256")},
             }),
-        } for index, chunk in enumerate(pending[offset:offset + 10])]
+        } for index, chunk in enumerate(flex[offset:offset + 10])]
         result = sqs.send_message_batch(QueueUrl=os.environ["ANALYZE_QUEUE_URL"], Entries=entries)
         if result.get("Failed"):
             raise RuntimeError(f"Failed to queue chunks for analysis: {result['Failed']}")
-    logger.info("Queued %d of %d chunks from %s (run %s)",
-                len(pending), len(chunks), manifest_key, run)
+    logger.info("Queued %d batch and %d Flex chunks from %s (run %s)",
+                batch_count, len(flex), manifest_key, run)
     return {
         "manifest_key": manifest_key, "manifest_version": version, "run": run,
         "chunks": len(chunks), "queued": len(pending), "skipped": len(chunks) - len(pending),
+        "batch": batch_count, "flex": len(flex),
     }
 
 
@@ -333,25 +390,19 @@ def validate_markdown(text):
         raise ValueError(f"Model output does not start with a topic heading: {first[:80]!r}")
 
 
-def edit(text):
-    response = bedrock.converse(
-        modelId=os.environ["MODEL_ID"],
-        system=[{"text": SYSTEM_PROMPT}, {"cachePoint": {"type": "default"}}],
-        messages=[{"role": "user", "content": [{"text": (
+def model_input(text):
+    return {
+        "system": [{"text": SYSTEM_PROMPT}],
+        "messages": [{"role": "user", "content": [{"text": (
             f"<document>\n{text}\n</document>\n\n"
             "Write the reference notes for this document."
         )}]}],
-        inferenceConfig={"maxTokens": int(os.environ["MAX_OUTPUT_TOKENS"])},
-        additionalModelRequestFields={
-            "thinking": {"type": "disabled"}, "output_config": {"effort": "high"},
-        },
-    )
-    usage = response.get("usage", {})
-    prompt_tokens = sum(usage.get(name, 0) for name in (
-        "inputTokens", "cacheReadInputTokens", "cacheWriteInputTokens",
-    ))
-    if prompt_tokens > PRICING_CLIFF_TOKENS:
-        logger.error("PricingCliff prompt_tokens=%d usage=%s", prompt_tokens, usage)
+        "inferenceConfig": {"maxTokens": int(os.environ["MAX_OUTPUT_TOKENS"])},
+        "additionalModelRequestFields": {"reasoningConfig": {"type": "disabled"}},
+    }
+
+
+def parse_response(response):
     if response.get("stopReason") != "end_turn":
         raise ValueError(f"Model did not complete the edit: {response.get('stopReason')}")
     output = "".join(
@@ -360,10 +411,47 @@ def edit(text):
     _, output = split_provenance(normalize_markdown(output).strip())
     output = output.strip()
     validate_markdown(output)
-    return output, usage
+    return output
 
 
-def complete(message):
+def read_chunk(chunk):
+    body = s3.get_object(
+        Bucket=os.environ["STAGING_BUCKET"], Key=chunk["key"], VersionId=chunk["version_id"],
+    )["Body"]
+    try:
+        raw = body.read(MAX_CHUNK_BYTES + 1)
+    finally:
+        body.close()
+    if len(raw) > MAX_CHUNK_BYTES:
+        raise ValueError(f"Chunk exceeds the {MAX_CHUNK_BYTES}-byte limit: {chunk['key']}")
+    if hashlib.sha256(raw).hexdigest() != chunk["sha256"]:
+        raise ValueError(f"Staged chunk does not match its manifest hash: {chunk['key']}")
+    text = raw.decode("utf-8")
+    provenance, content = split_provenance(text)
+    if not content.strip():
+        raise ValueError(f"Staged chunk is empty: {chunk['key']}")
+    return raw, text, provenance
+
+
+def save_response(chunk, raw, provenance, response):
+    output = parse_response(response)
+    data = (f"{provenance}\n\n{output}\n" if provenance else f"{output}\n").encode("utf-8")
+    ratio = len(data) / len(raw)
+    if ratio < HIGH_COMPRESSION_RATIO and output != NO_CONTENT:
+        logger.warning("HighCompression key=%s ratio=%.2f", chunk["key"], ratio)
+    s3.put_object(
+        Bucket=os.environ["ANALYZED_BUCKET"], Key=chunk["key"], Body=data,
+        ContentType="text/markdown; charset=utf-8",
+        Metadata={
+            "source-sha256": chunk["sha256"], "source-version": chunk["version_id"],
+            "prompt-sha256": PROMPT_SHA256, "model-id": os.environ["MODEL_ID"],
+            "sha256": hashlib.sha256(data).hexdigest(),
+        },
+    )
+    logger.info("Analyzed %s ratio=%.2f usage=%s", chunk["key"], ratio, response.get("usage", {}))
+
+
+def complete(message, *, notify=True):
     run, key = message["run"], message["chunk"]["key"]
     table = os.environ["TRACKING_TABLE"]
     # The chunk marker and counter change together, so redelivered messages are counted once.
@@ -393,52 +481,208 @@ def complete(message):
     item = dynamodb.get_item(
         TableName=table, Key={"pk": {"S": run}, "sk": {"S": "RUN"}}, ConsistentRead=True,
     ).get("Item")
-    if item and int(item["done"]["N"]) >= int(item["expected"]["N"]):
+    ready = bool(item and int(item["done"]["N"]) >= int(item["expected"]["N"]))
+    if ready and notify:
         send_verify(message["manifest_key"], message["manifest_version"])
+    return ready
 
 
 def analyze(message):
     chunk = message["chunk"]
-    if analysis(chunk) is None:
-        body = s3.get_object(
-            Bucket=os.environ["STAGING_BUCKET"], Key=chunk["key"], VersionId=chunk["version_id"],
-        )["Body"]
-        try:
-            raw = body.read(MAX_CHUNK_BYTES + 1)
-        finally:
-            body.close()
-        if len(raw) > MAX_CHUNK_BYTES:
-            raise ValueError(
-                f"Chunk exceeds the {MAX_CHUNK_BYTES}-byte budget for the "
-                f"{PRICING_CLIFF_TOKENS}-token price tier: {chunk['key']}"
-            )
-        if hashlib.sha256(raw).hexdigest() != chunk["sha256"]:
-            raise ValueError(f"Staged chunk does not match its manifest hash: {chunk['key']}")
-        text = raw.decode("utf-8")
-        provenance, content = split_provenance(text)
-        if not content.strip():
-            raise ValueError(f"Staged chunk is empty: {chunk['key']}")
-        try:
-            output, usage = edit(text)
-        except ClientError as error:
-            if error.response["Error"]["Code"] in RETRYABLE_ERRORS:
-                raise RetryLater(str(error)) from error
-            raise
-        data = (f"{provenance}\n\n{output}\n" if provenance else f"{output}\n").encode("utf-8")
-        ratio = len(data) / len(raw)
-        if ratio < HIGH_COMPRESSION_RATIO and output != NO_CONTENT:
-            logger.warning("HighCompression key=%s ratio=%.2f", chunk["key"], ratio)
-        s3.put_object(
-            Bucket=os.environ["ANALYZED_BUCKET"], Key=chunk["key"], Body=data,
-            ContentType="text/markdown; charset=utf-8",
-            Metadata={
-                "source-sha256": chunk["sha256"], "source-version": chunk["version_id"],
-                "prompt-sha256": PROMPT_SHA256, "model-id": os.environ["MODEL_ID"],
-                "sha256": hashlib.sha256(data).hexdigest(),
-            },
-        )
-        logger.info("Analyzed %s ratio=%.2f usage=%s", chunk["key"], ratio, usage)
+    with coordination.locked(hashlib.sha256(chunk["key"].encode()).hexdigest()):
+        if analysis(chunk) is None:
+            raw, text, provenance = read_chunk(chunk)
+            try:
+                response = bedrock.converse(
+                    modelId=os.environ["MODEL_ID"], serviceTier={"type": "flex"},
+                    **model_input(text),
+                )
+            except ClientError as error:
+                if error.response["Error"]["Code"] in RETRYABLE_ERRORS:
+                    raise RetryLater(str(error)) from error
+                raise
+            save_response(chunk, raw, provenance, response)
     complete(message)
+
+
+def batch_request(operation, **kwargs):
+    try:
+        return operation(**kwargs)
+    except ClientError as error:
+        if error.response["Error"]["Code"] in RETRYABLE_ERRORS | {"ServiceQuotaExceededException"}:
+            raise RetryLater(str(error)) from error
+        raise
+
+
+def analyze_batch(message):
+    manifest, _ = current_manifest(message["manifest_key"], message["manifest_version"])
+    if manifest is None:
+        logger.info("Skipping batch for superseded manifest %s", message["manifest_key"])
+        return
+    chunks = message["chunks"]
+    if len(chunks) != BATCH_SIZE:
+        raise ValueError(f"Expected {BATCH_SIZE} batch records, got {len(chunks)}")
+    job_id = hashlib.sha256(f"{message['run']}\n{message['offset']}".encode()).hexdigest()
+    table = os.environ["TRACKING_TABLE"]
+    job_key = {"pk": {"S": message["run"]}, "sk": {"S": f"JOB#{job_id}"}}
+    item = dynamodb.get_item(TableName=table, Key=job_key, ConsistentRead=True).get("Item")
+    bucket = os.environ["BATCH_BUCKET"]
+    input_key = f"jobs/{job_id}/input.jsonl"
+    output_prefix = f"jobs/{job_id}/output/"
+    if item is None:
+        state = dynamodb.get_item(
+            TableName=table,
+            Key={"pk": {"S": message["run"]}, "sk": {"S": "RUN"}}, ConsistentRead=True,
+        ).get("Item")
+        if not state or int(state["expires"]["N"]) <= int(time.time()) + 48 * 60 * 60:
+            raise RuntimeError("Tracking state expires too soon to submit the batch job")
+        lines = []
+        for index, chunk in enumerate(chunks):
+            _, text, _ = read_chunk(chunk)
+            lines.append(json.dumps({
+                "recordId": str(index), "modelInput": model_input(text),
+            }, ensure_ascii=False).encode() + b"\n")
+        s3.put_object(Bucket=bucket, Key=input_key, Body=b"".join(lines),
+                      ContentType="application/jsonl")
+        result = batch_request(
+            batch_client.create_model_invocation_job,
+            jobName=f"alexandria-{job_id[:48]}", clientRequestToken=job_id,
+            roleArn=os.environ["BATCH_ROLE_ARN"], modelId=os.environ["MODEL_ID"],
+            modelInvocationType="Converse", timeoutDurationInHours=48,
+            inputDataConfig={"s3InputDataConfig": {"s3Uri": f"s3://{bucket}/{input_key}"}},
+            outputDataConfig={"s3OutputDataConfig": {"s3Uri": f"s3://{bucket}/{output_prefix}"}},
+        )
+        item = {
+            **job_key, "arn": {"S": result["jobArn"]},
+            "expires": {"N": str(int(time.time()) + RUN_TTL_SECONDS)},
+        }
+        dynamodb.put_item(TableName=table, Item=item)
+    result = batch_request(batch_client.get_model_invocation_job, jobIdentifier=item["arn"]["S"])
+    if result["status"] not in ("Completed", "PartiallyCompleted", "Failed", "Expired", "Stopped"):
+        raise RetryLater(f"Batch {item['arn']['S']} is {result['status']}")
+    expected = {str(index): chunk for index, chunk in enumerate(chunks)}
+    seen = set()
+    failed = []
+    for page in s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=output_prefix):
+        for obj in page.get("Contents", []):
+            if not obj["Key"].endswith(".jsonl.out"):
+                continue
+            body = s3.get_object(Bucket=bucket, Key=obj["Key"])["Body"]
+            try:
+                for line in body.iter_lines():
+                    if not line.strip():
+                        continue
+                    record = json.loads(line)
+                    record_id = record["recordId"]
+                    if record_id not in expected or record_id in seen:
+                        raise ValueError(f"Unexpected or duplicate batch record: {record_id}")
+                    seen.add(record_id)
+                    chunk = expected[record_id]
+                    if "error" in record:
+                        logger.error("BatchRecordFailed key=%s error=%s", chunk["key"], record["error"])
+                        failed.append(chunk)
+                    elif analysis(chunk) is None:
+                        try:
+                            raw, _, provenance = read_chunk(chunk)
+                            save_response(chunk, raw, provenance, record["modelOutput"])
+                        except (ValueError, KeyError, TypeError) as error:
+                            logger.error("BatchRecordFailed key=%s error=%s", chunk["key"], error)
+                            failed.append(chunk)
+            finally:
+                body.close()
+    for record_id in expected.keys() - seen:
+        logger.error("BatchRecordMissing key=%s status=%s", expected[record_id]["key"], result["status"])
+        failed.append(expected[record_id])
+    if failed:
+        s3.put_object(
+            Bucket=bucket, Key=f"recovery/{message['run']}/{job_id}.json",
+            Body=json.dumps(failed).encode(), ContentType="application/json",
+        )
+    ready = False
+    for chunk in chunks:
+        ready = complete({
+            "run": message["run"], "manifest_key": message["manifest_key"],
+            "manifest_version": message["manifest_version"], "chunk": chunk,
+        }, notify=False) or ready
+    if ready:
+        send_verify(message["manifest_key"], message["manifest_version"])
+
+
+def retry_failed(source_key, attempt, *, manifest_version=None, automatic=False):
+    if not isinstance(attempt, int) or isinstance(attempt, bool) or attempt < 1:
+        raise ValueError("A positive integer retry attempt is required")
+    manifest_key = manifest_key_for(source_key)
+    with coordination.locked(coordination.source_id(source_key)):
+        manifest, version = current_manifest(manifest_key, manifest_version)
+        if manifest is None:
+            return {"status": "superseded"}
+        run = hashlib.sha256(
+            f"{manifest_key}\n{version}\n{PROMPT_SHA256}\n{os.environ['MODEL_ID']}".encode()
+        ).hexdigest()
+        state = dynamodb.get_item(
+            TableName=os.environ["TRACKING_TABLE"],
+            Key={"pk": {"S": run}, "sk": {"S": "RUN"}}, ConsistentRead=True,
+        ).get("Item")
+        if not state:
+            raise RuntimeError(f"No active tracking state for {manifest_key}")
+        marker_key = {"pk": {"S": run}, "sk": {"S": "AUTO_RECOVERY"}}
+        if automatic and dynamodb.get_item(
+            TableName=os.environ["TRACKING_TABLE"], Key=marker_key, ConsistentRead=True,
+        ).get("Item"):
+            return {"status": "already_queued"}
+        active = {chunk["key"]: chunk for chunk in manifest["chunks"]}
+        failed = {}
+        for page in s3.get_paginator("list_objects_v2").paginate(
+            Bucket=os.environ["BATCH_BUCKET"], Prefix=f"recovery/{run}/",
+        ):
+            for obj in page.get("Contents", []):
+                body = s3.get_object(Bucket=os.environ["BATCH_BUCKET"], Key=obj["Key"])["Body"]
+                try:
+                    records = json.loads(body.read())
+                finally:
+                    body.close()
+                for chunk in records:
+                    if active.get(chunk["key"]) != chunk:
+                        raise ValueError(f"Recovery chunk does not match manifest: {chunk['key']}")
+                    failed[chunk["key"]] = chunk
+        chunks = [failed[key] for key in sorted(failed)]
+        pending = [chunk for chunk, result in zip(chunks, analyses(chunks)) if result is None]
+        batch_count = len(pending) // BATCH_SIZE * BATCH_SIZE
+        if batch_count and int(state["expires"]["N"]) <= int(time.time()) + 48 * 60 * 60:
+            raise RuntimeError(f"Tracking state expires too soon for batch recovery: {manifest_key}")
+        for offset in range(0, batch_count, BATCH_SIZE):
+            group = pending[offset:offset + BATCH_SIZE]
+            fingerprint = hashlib.sha256(
+                "\n".join(chunk["key"] for chunk in group).encode()
+            ).hexdigest()
+            sqs.send_message(
+                QueueUrl=os.environ["BATCH_QUEUE_URL"],
+                MessageBody=json.dumps({
+                    "run": run, "manifest_key": manifest_key, "manifest_version": version,
+                    "chunks": group, "offset": f"retry-{attempt}-{fingerprint}",
+                }),
+            )
+        flex = pending[batch_count:]
+        for offset in range(0, len(flex), 10):
+            entries = [{
+                "Id": str(index),
+                "MessageBody": json.dumps({
+                    "run": run, "manifest_key": manifest_key, "manifest_version": version,
+                    "chunk": chunk,
+                }),
+            } for index, chunk in enumerate(flex[offset:offset + 10])]
+            result = sqs.send_message_batch(QueueUrl=os.environ["ANALYZE_QUEUE_URL"], Entries=entries)
+            if result.get("Failed"):
+                raise RuntimeError(f"Failed to queue Flex recovery: {result['Failed']}")
+        if automatic and pending:
+            dynamodb.put_item(TableName=os.environ["TRACKING_TABLE"], Item={
+                **marker_key, "expires": state["expires"],
+            })
+        logger.info("Queued batch recovery=%d Flex recovery=%d for %s",
+                    batch_count, len(flex), manifest_key)
+        return {
+            "queued": len(pending), "batch": batch_count, "flex": len(flex), "attempt": attempt,
+        }
 
 
 def delete_batch(bucket, objects):
@@ -468,7 +712,8 @@ def verify(manifest_key, manifest_version=None):
                          manifest_key, len(absent), len(chunks), absent[:5])
             return {
                 "manifest_key": manifest_key, "manifest_version": version,
-                "status": "incomplete", "chunks": len(chunks), "missing": len(absent),
+                "source_key": manifest["source_key"], "status": "incomplete",
+                "chunks": len(chunks), "missing": len(absent),
                 "missing_keys": absent[:100],
             }
         if any(not result["version_id"] for result in results):
@@ -506,7 +751,7 @@ def verify(manifest_key, manifest_version=None):
     }
 
 
-def queue_handler(handler, give_up=None):
+def queue_handler(handler, give_up=None, failure_counter=None):
     # RETRY_LIMIT caps throttled retries and FAILURE_LIMIT caps other failures. When a cap is
     # reached the message moves to the dead-letter queue and give_up settles it, so the run
     # still finishes and verification reports the chunk as missing.
@@ -532,12 +777,14 @@ def queue_handler(handler, give_up=None):
                 logger.info("Deferring %s: %s", message["messageId"], error)
                 sqs.change_message_visibility(
                     QueueUrl=os.environ["QUEUE_URL"],
-                    ReceiptHandle=message["receiptHandle"], VisibilityTimeout=60,
+                    ReceiptHandle=message["receiptHandle"],
+                    VisibilityTimeout=int(os.environ.get("RETRY_VISIBILITY", "60")),
                 )
                 failures.append({"itemIdentifier": message["messageId"]})
             except Exception:
                 limit = int(os.environ.get("FAILURE_LIMIT", "0"))
-                if not limit or receives < limit:
+                failures_seen = failure_counter(json.loads(message["body"])) if failure_counter else receives
+                if not limit or failures_seen < limit:
                     raise
                 logger.exception("Analysis failed for %s", message["messageId"])
                 abandon(message, receives)
@@ -546,6 +793,8 @@ def queue_handler(handler, give_up=None):
 
 
 def transfer_handler(event, context):
+    if "retry_batch" in event:
+        return retry_failed(event["retry_batch"], event["attempt"])
     if "source_key" in event:
         return transfer(manifest_key_for(event["source_key"]))
     results = []
@@ -560,9 +809,45 @@ def transfer_handler(event, context):
 
 
 analyze_handler = queue_handler(analyze, give_up=complete)
-verify_queue_handler = queue_handler(
-    lambda body: verify(body["manifest_key"], body["manifest_version"])
-)
+
+
+def batch_failure_count(message):
+    job_id = hashlib.sha256(f"{message['run']}\n{message['offset']}".encode()).hexdigest()
+    result = dynamodb.update_item(
+        TableName=os.environ["TRACKING_TABLE"],
+        Key={"pk": {"S": message["run"]}, "sk": {"S": f"FAILURES#{job_id}"}},
+        UpdateExpression="SET #expires = :expires ADD #failures :one",
+        ExpressionAttributeNames={"#expires": "expires", "#failures": "failures"},
+        ExpressionAttributeValues={
+            ":expires": {"N": str(int(time.time()) + RUN_TTL_SECONDS)}, ":one": {"N": "1"},
+        },
+        ReturnValues="UPDATED_NEW",
+    )
+    return int(result["Attributes"]["failures"]["N"])
+
+
+def abandon_batch(message):
+    job_id = hashlib.sha256(f"{message['run']}\n{message['offset']}".encode()).hexdigest()
+    s3.put_object(
+        Bucket=os.environ["BATCH_BUCKET"], Key=f"recovery/{message['run']}/{job_id}.json",
+        Body=json.dumps(message["chunks"]).encode(), ContentType="application/json",
+    )
+    ready = False
+    for chunk in message["chunks"]:
+        ready = complete({**message, "chunk": chunk}, notify=False) or ready
+    if ready:
+        send_verify(message["manifest_key"], message["manifest_version"])
+
+
+batch_handler = queue_handler(analyze_batch, give_up=abandon_batch, failure_counter=batch_failure_count)
+def verify_queued(body):
+    result = verify(body["manifest_key"], body["manifest_version"])
+    if result["status"] == "incomplete":
+        retry_failed(result["source_key"], 1, manifest_version=result["manifest_version"],
+                     automatic=True)
+
+
+verify_queue_handler = queue_handler(verify_queued)
 
 
 def verify_handler(event, context):

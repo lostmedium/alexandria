@@ -2,13 +2,47 @@
 
 Alexandria downloads PDFs, converts them to Markdown, and prepares chunks for
 AI processing. It stages a completed PDF's chunks and a manifest in S3, then
-analyzes every staged chunk with Claude Haiku 5.5 on Amazon Bedrock and writes
-the verified results to an analyzed bucket.
+analyzes every staged chunk with Amazon Nova 2 Lite on Amazon Bedrock and writes
+the verified results to an analyzed bucket. It assembles the verified chunks
+into one Markdown file per PDF in an output bucket.
 
 The downloader checks each PDF's RSS feed daily at 00:00 UTC. S3 events and SQS
 queues start processing when a PDF is uploaded. Staging runs after all parts of
 that PDF have been chunked, rather than on a schedule. Analysis runs after
 staging publishes that PDF's manifest.
+
+## Data flow
+
+```mermaid
+flowchart TD
+    A[PDF sources and RSS feeds] --> B[Download Lambda]
+    B --> C[(Downloads bucket: PDFs)]
+    C -->|S3 event and SQS| D[Split PDF]
+    D --> E[(Parts bucket: PDF parts)]
+    E -->|S3 event and SQS| F[Convert to Markdown]
+    F --> G[(Markdown bucket)]
+    G -->|S3 event and SQS| H[Chunk Markdown]
+    H --> I[(Chunks bucket)]
+    I -->|Completion marker and SQS| J[Stage completed PDF]
+    J --> K[(Staging bucket: chunks and manifest)]
+    K -->|Manifest event and SQS| L[Transfer: select pending chunks]
+    L -->|Complete groups of 100| M[Batch queue and worker]
+    M --> N[(Batch bucket: input JSONL)]
+    N --> O[Bedrock Nova 2 Lite: batch]
+    O --> P[(Batch bucket: raw output)]
+    P --> Q[Validate and save results]
+    L -->|Remaining 0–99| R[Flex queue and worker]
+    R --> S[Bedrock Nova 2 Lite: Flex]
+    S --> Q
+    Q --> T[(Analyzed bucket: edited Markdown chunks)]
+    T --> U[Verify all manifest chunks]
+    U -->|Complete| V[(Analyzed bucket: verified manifest)]
+    V -->|Manifest event and SQS| W[Assemble chunks in order]
+    W --> X[(Output bucket: complete Markdown)]
+```
+
+The analyzed bucket contains the Nova-edited chunks under their staged keys.
+The output bucket contains the assembled Markdown files.
 
 ## Deployment
 
@@ -20,11 +54,11 @@ Docker daemon for the processing images. Install the Python dependencies with
 ```sh
 cdk deploy AlexandriaDynamodbStack AlexandriaCoordinationStack \
   AlexandriaDownloadStack AlexandriaProcessingStack AlexandriaCleanupStack \
-  AlexandriaStagingStack AlexandriaTransferStack
+  AlexandriaStagingStack AlexandriaTransferStack AlexandriaOutputStack
 ```
 
-Deploy outside the download schedule. The cleanup, staging and transfer stacks must
-be ready before the downloader runs. The `pdf` table is retained when its stack is
+Deploy outside the download schedule. The cleanup, staging, transfer and output
+stacks must be ready before the downloader runs. The `pdf` table is retained when its stack is
 deleted; handle any retained table before creating a replacement with the same
 name.
 
@@ -50,6 +84,11 @@ keep their existing part sizes; upload a PDF as a new S3 version to use 50-page
 parts. Completed part records created before chunk-count tracking cannot be
 verified for staging; re-upload those PDFs to regenerate their records and
 chunks.
+
+Before upgrading from Claude analysis, drain the transfer, analyze and verify
+queues and wait for in-flight work to finish. Deploy the updated transfer stack,
+then invoke transfer for existing PDFs to generate Nova analyses. Existing
+manifests do not automatically generate new events on deployment.
 
 ## PDF sources
 
@@ -185,7 +224,8 @@ the staging dead-letter queue; monitor and redrive it. Retries reuse
 already-copied chunks, but the final pass must finish within the timeout to
 publish a manifest.
 
-All six application buckets have versioning enabled. Noncurrent object versions
+The pipeline and output buckets have versioning enabled; the batch working
+bucket is not versioned. Noncurrent object versions
 become eligible for expiration seven days after they become noncurrent; current
 objects do not expire under these rules. Deletes create delete markers, and
 older versions remain recoverable until the lifecycle policy expires them.
@@ -200,11 +240,15 @@ does not already have a current analysis. An analysis is current when the
 analyzed object's `source-sha256`, `prompt-sha256` and `model-id` metadata
 match the staged chunk, the prompt and the model.
 
-The analyze Lambda reads each chunk by its staged version ID, checks its
-SHA-256 hash and sends it to the Global cross-Region inference (CRIS) profile
-`global.anthropic.claude-haiku-5-5` through the Bedrock Converse API. Thinking
-is disabled, effort is `high`, and the system prompt is cached. Up to 50
-analyses run at once by default.
+For each PDF, complete groups of 100 pending chunks use asynchronous Bedrock
+batch inference; the remaining 0–99 use the Flex service tier. Both use the
+global cross-Region inference profile `global.amazon.nova-2-lite-v1:0`, the
+same prompt and Converse request format, with extended thinking disabled.
+The workers read each staged chunk by version ID and verify its SHA-256 hash.
+Requests allow up to 32,000 output tokens; truncated responses are rejected.
+Up to 50 Flex workers and two batch queue workers run concurrently by default.
+Submitted batch jobs run asynchronously for up to 48 hours; the queue checks
+their status every five minutes.
 
 The chunk is sent inside `<document>` tags, and the model is told never to
 follow instructions inside them. The prompt asks for reference notes, not a
@@ -228,31 +272,16 @@ with the source hash, source version, prompt hash, model ID and output hash in
 its metadata. Very short outputs relative to the input are logged as
 `HighCompression` for review.
 
-Claude Haiku 5.5 is available only on the Bedrock Standard tier. Batch
-inference and the Flex tier do not support it, so every chunk is an on-demand
-request. Caching the system prompt is the main cost saving: every chunk
-shares the same system prompt (about 2,500 tokens, above the 512-token cache
-minimum), so while the analyze queue keeps requests flowing, each request
-after the first in a five-minute window reads it from the cache.
-
-Claude Haiku 5.5 charges more for a request whose prompt exceeds 100,000
-tokens. The count includes the system prompt, cache reads, cache writes and
-the uncached input. Input and output for that whole request are billed at the
-higher rate, even with a cache hit. Claude's tokenizer produces at most one
-token per UTF-8 byte, so the analyze Lambda rejects any chunk larger than
-100,000 bytes minus the system prompt and 1,000 bytes of request overhead
-before calling Bedrock. Processing caps chunks at 15,000 characters, so
-normal chunks are far below this limit. If Bedrock's reported prompt tokens
-exceed 100,000, the Lambda logs `PricingCliff`. Monitor for both messages.
-
-Global CRIS can route requests from `us-east-2` to any commercial AWS Region.
-The Bedrock account must have access to Anthropic models. The analyze role is
-granted `bedrock:InvokeModel` on the global inference profile in `us-east-2`,
-on the foundation model in `us-east-2` and on the Region-less
-`arn:aws:bedrock:::foundation-model/anthropic.claude-haiku-5-5`. Bedrock
-evaluates that last resource with `aws:RequestedRegion` set to `unspecified`.
-A Region-restricting SCP must therefore allow it, for example by exempting
-requests that have a `bedrock:InferenceProfileArn`.
+Chunks larger than 100,000 UTF-8 bytes are rejected; this is a byte limit,
+not an exact token count. Processing normally caps chunks at 15,000 characters.
+Global CRIS can route requests from `us-east-2` to other AWS Regions; review data
+residency requirements and any Region-restricting SCP. The account must have
+access to Nova 2 Lite and sufficient batch and Flex quotas. AWS lists Nova 2 Lite
+batch support in `us-east-2`; the global profile has been used successfully for
+batch jobs in this project. A rejection is reported, not silently
+switched to a US profile or a different service tier. The Lambda runtime's
+bundled boto3 must support Converse `serviceTier` and
+`CreateModelInvocationJob` with `modelInvocationType="Converse"`.
 
 ### Verification
 
@@ -264,6 +293,33 @@ bucket and deletes obsolete analyses for that PDF only. The analyzed manifest
 lists each chunk's key, analyzed version ID, source SHA-256 and output SHA-256,
 plus the staging manifest version, model ID and prompt hash. If any chunk is
 missing, verification logs `AnalysisIncomplete` and does not write a manifest.
+
+### Assembled output
+
+The output bucket is named `alexandria-output-<account-id>-<region>` and is
+also returned as the `OutputBucketName` stack output. Each PDF is assembled as
+`<source PDF key>.md`: for example, `guides/My guide.pdf.md`. A project with S3
+read access can reference that bucket and key directly.
+
+Publishing a verified analyzed manifest starts assembly through SQS. The
+assembler reads its exact chunk versions, verifies their hashes, sorts by part
+and chunk number, and removes only the generated provenance headers and
+no-content markers. It joins the remaining Markdown without another model call.
+It skips superseded manifests and preserves the previous output if assembly
+fails. Output objects are versioned; noncurrent versions expire after seven
+days. The Lambda has a 15-minute timeout and 10 GiB of temporary storage.
+Monitor the output dead-letter queue and redrive failed messages.
+
+Deployment does not generate events for existing manifests. To assemble an
+already verified PDF, invoke the output function named in the
+`OutputFunctionName` stack output:
+
+```sh
+aws lambda invoke --region us-east-2 \
+  --function-name <OutputFunctionName> \
+  --cli-binary-format raw-in-base64-out \
+  --payload '{"source_key": "guides/My guide.pdf"}' /dev/stdout
+```
 
 ### Running manually
 
@@ -282,10 +338,9 @@ aws lambda invoke --region us-east-2 \
   --payload '{"source_key": "guides/My guide.pdf"}' /dev/stdout
 ```
 
-Transfer queues only chunks that are missing or out of date, then verifies.
-Changing the prompt or the model makes every existing analysis out of date. A
-manual transfer started while an automatic run for the same PDF is still in
-progress may analyze some chunks twice. The function names are stack outputs.
+Transfer preserves its original routing for a manifest and reuses current
+analyses. Changing the prompt or the model makes existing analyses out of date.
+The function names are stack outputs.
 
 Throttling and temporary Bedrock errors return the message to the queue after
 60 seconds, for up to 60 attempts. Other analysis failures, such as truncated
@@ -295,13 +350,33 @@ analyze dead-letter queue and counts the chunk as settled. The run therefore
 still finishes, and verification logs `AnalysisIncomplete` with the missing
 chunk keys. The queue's own limit of 100 receives is only a backstop.
 
-Chunks are never lost: the staging manifest and the analyzed bucket are the
-record of what is done, and the queues only carry work. After fixing the cause,
-run the transfer Lambda manually; it re-queues only missing or outdated
-chunks. Monitor the transfer, analyze and verify dead-letter queues.
+Batch record errors and missing results are logged and recorded in the batch
+bucket. Verification reports incomplete manifests without publishing them.
+It automatically retries failed batch records in complete groups of 100, using
+Flex for the remainder. Automatic recovery runs once per manifest; if recovery
+also fails, investigate the errors and manually retry the remaining records:
 
-To stop all analysis immediately, disable the analyze queue trigger. Messages
-wait in the queue until it is re-enabled:
+```sh
+aws lambda invoke --region us-east-2 \
+  --function-name <TransferFunctionName> \
+  --cli-binary-format raw-in-base64-out \
+  --payload '{"retry_batch":"guides/My guide.pdf","attempt":1}' /dev/stdout
+```
+
+The response reports queued, batch and Flex counts. Repeating the same attempt
+uses the same batch job identifiers; if that retry fails, use a higher `attempt`
+number. Wait for a retry to finish before
+starting another. Tracking records expire after 30 days, and recovery requires
+at least 48 hours of remaining tracking lifetime. Transfer queues retain
+messages for 14 days; if queued work expires, invoke transfer again before
+tracking expires. Monitor the transfer,
+analyze, batch and verify dead-letter queues and logs. The retained batch bucket
+contains internal inputs, outputs, routes and recovery records; do not delete
+them while work or recovery is pending.
+
+To pause Flex analysis, disable the analyze queue trigger. Batch jobs continue
+independently; disabling their queue trigger does not cancel submitted jobs.
+Messages wait in the queue until it is re-enabled:
 
 ```sh
 FUNCTION=$(aws cloudformation describe-stack-resources --region us-east-2 \
@@ -313,28 +388,20 @@ UUID=$(aws lambda list-event-source-mappings --region us-east-2 \
 aws lambda update-event-source-mapping --region us-east-2 --uuid "$UUID" --no-enabled
 ```
 
-Use `--enabled` to resume. To discard the queued work instead, purge the
-analyze queue with `aws sqs purge-queue`, then run the transfer Lambda again
-later.
+Use `--enabled` to resume.
 
 ### Concurrency
 
-Set the number of concurrent analyses at deploy time; the default is 50:
+Set the number of concurrent Flex analyses at deploy time; the default is 50:
 
 ```sh
 cdk deploy AlexandriaTransferStack -c analyzeConcurrency=100
 ```
 
-The practical limit is the account's Bedrock quota
-`Cross-Region InvokeModel tokens per minute` for Claude Haiku 5.5 in
-`us-east-2`, shown in Service Quotas. Each request counts its input, cache
-writes and output against that quota, and each output token counts about five
-times. A typical chunk uses about 20,000 quota tokens, and a request takes
-about 30 seconds. Each concurrent analysis therefore needs about 40,000 tokens
-per minute. Divide the quota by 40,000 to find a concurrency that will not be
-throttled. A higher setting is safe, because throttled chunks wait and retry,
-but it adds little speed. Lambda concurrency counts against the account's
-concurrent-executions limit, which defaults to 1,000.
+Set concurrency according to the account's Nova 2 Lite request and token
+quotas and other callers sharing them. Flex throttling is retried through SQS;
+batch inference has separate quotas. Lambda concurrency also counts against
+the account's concurrency limit.
 
 Each PDF processing function has a 15-minute timeout, 4 GiB memory and 10 GiB
 temporary storage. Large or complex PDFs can still exceed these limits,

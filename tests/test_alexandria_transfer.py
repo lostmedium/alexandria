@@ -1,4 +1,5 @@
 import hashlib
+import io
 import importlib.util
 import json
 import os
@@ -24,7 +25,24 @@ transfer = importlib.util.module_from_spec(spec)
 with patch.object(boto3, "client"):
     spec.loader.exec_module(transfer)
 
-MODEL = "global.anthropic.claude-haiku-5-5"
+MODEL = "global.amazon.nova-2-lite-v1:0"
+
+
+class FakeStreamingBody(io.BytesIO):
+    def iter_lines(self):
+        while line := self.readline():
+            yield line.rstrip(b"\r\n")
+
+    def __iter__(self):
+        while chunk := self.read(1024):
+            yield chunk
+
+
+class TransferFakeS3(FakeS3):
+    def get_object(self, **args):
+        result = super().get_object(**args)
+        result["Body"] = FakeStreamingBody(result["Body"].read())
+        return result
 
 
 class FakeSQS:
@@ -48,12 +66,25 @@ class FakeDynamo:
     def __init__(self):
         self.items = {}
 
-    def put_item(self, TableName, Item):
+    def put_item(self, TableName, Item, ConditionExpression=None):
+        if ConditionExpression and (Item["pk"]["S"], Item["sk"]["S"]) in self.items:
+            raise ClientError({
+                "Error": {"Code": "ConditionalCheckFailedException", "Message": "exists"}
+            }, "PutItem")
         self.items[(Item["pk"]["S"], Item["sk"]["S"])] = Item
 
     def get_item(self, TableName, Key, ConsistentRead):
         item = self.items.get((Key["pk"]["S"], Key["sk"]["S"]))
         return {"Item": item} if item else {}
+
+    def update_item(self, TableName, Key, UpdateExpression, ExpressionAttributeNames,
+                    ExpressionAttributeValues, ReturnValues):
+        key = (Key["pk"]["S"], Key["sk"]["S"])
+        item = self.items.setdefault(key, dict(Key))
+        value = int(item.get("failures", {"N": "0"})["N"]) + 1
+        item["failures"] = {"N": str(value)}
+        item["expires"] = ExpressionAttributeValues[":expires"]
+        return {"Attributes": {"failures": item["failures"]}}
 
     def transact_write_items(self, TransactItems):
         put, update = TransactItems[0]["Put"], TransactItems[1]["Update"]
@@ -90,12 +121,29 @@ class FakeBedrock:
         }
 
 
+class FakeBatch:
+    def __init__(self):
+        self.calls = []
+        self.status = "InProgress"
+        self.error = None
+
+    def create_model_invocation_job(self, **args):
+        self.calls.append(args)
+        return {"jobArn": args["jobName"]}
+
+    def get_model_invocation_job(self, **args):
+        if self.error:
+            raise self.error
+        return {"status": self.status}
+
+
 class TransferTest(unittest.TestCase):
     def setUp(self):
-        self.s3 = FakeS3()
+        self.s3 = TransferFakeS3()
         self.sqs = FakeSQS()
         self.dynamodb = FakeDynamo()
         self.bedrock = FakeBedrock()
+        self.batch = FakeBatch()
         self.coordination = FakeCoordination()
         self.source_key = "guides/a.pdf"
         source = self.coordination.source_id(self.source_key)
@@ -112,13 +160,16 @@ class TransferTest(unittest.TestCase):
         self.publish_manifest()
         for attribute, value in (
             ("s3", self.s3), ("sqs", self.sqs), ("dynamodb", self.dynamodb),
-            ("bedrock", self.bedrock), ("coordination", self.coordination),
+            ("bedrock", self.bedrock), ("batch_client", self.batch),
+            ("coordination", self.coordination),
         ):
             change = patch.object(transfer, attribute, value)
             change.start()
             self.addCleanup(change.stop)
         environment = patch.dict(os.environ, {
             "STAGING_BUCKET": "staging", "ANALYZED_BUCKET": "analyzed",
+            "BATCH_BUCKET": "batch", "BATCH_QUEUE_URL": "batch-queue",
+            "BATCH_ROLE_ARN": "batch-role",
             "TRACKING_TABLE": "tracking", "ANALYZE_QUEUE_URL": "analyze",
             "VERIFY_QUEUE_URL": "verify", "QUEUE_URL": "own", "MODEL_ID": MODEL,
             "MAX_OUTPUT_TOKENS": "16000",
@@ -173,9 +224,9 @@ class TransferTest(unittest.TestCase):
         call = self.bedrock.calls[0]
         self.assertEqual(call["modelId"], MODEL)
         self.assertEqual(call["additionalModelRequestFields"], {
-            "thinking": {"type": "disabled"}, "output_config": {"effort": "high"},
+            "reasoningConfig": {"type": "disabled"},
         })
-        self.assertEqual(call["system"][1], {"cachePoint": {"type": "default"}})
+        self.assertEqual(call["serviceTier"], {"type": "flex"})
         self.assertTrue(call["messages"][0]["content"][0]["text"].startswith(
             f"<document>\n> Source: {self.source_key}\n"
         ))
@@ -234,11 +285,7 @@ class TransferTest(unittest.TestCase):
                 transfer.analyze_handler(self.sqs_event(message), None)
         self.assertNotIn(("analyzed", message["chunk"]["key"]), self.s3.objects)
 
-    def test_requests_stay_under_the_pricing_cliff(self):
-        self.assertLessEqual(
-            len(transfer.SYSTEM_PROMPT.encode()) + transfer.MAX_CHUNK_BYTES
-            + transfer.REQUEST_OVERHEAD_TOKENS, transfer.PRICING_CLIFF_TOKENS,
-        )
+    def test_oversized_chunk_is_rejected(self):
         body = b"x" * (transfer.MAX_CHUNK_BYTES + 1)
         digest = hashlib.sha256(body).hexdigest()
         key = f"{self.prefix}revision-r__generation-g__part-000001-chunk-000004-{digest}.md"
@@ -246,18 +293,9 @@ class TransferTest(unittest.TestCase):
         self.chunks.append({"key": key, "version_id": version, "sha256": digest})
         self.publish_manifest()
         transfer.transfer_handler({"source_key": self.source_key}, None)
-        with self.assertRaisesRegex(ValueError, "price tier"):
+        with self.assertRaisesRegex(ValueError, "byte limit"):
             transfer.analyze_handler(self.sqs_event(self.sqs.messages["analyze"][-1]), None)
         self.assertEqual(self.bedrock.calls, [])
-
-        self.bedrock.response = {
-            "stopReason": "end_turn",
-            "output": {"message": {"content": [{"text": "### Topic\n\nDetail.\n"}]}},
-            "usage": {"inputTokens": 99000, "cacheReadInputTokens": 2000, "outputTokens": 5},
-        }
-        with self.assertLogs(transfer.logger, "ERROR") as logs:
-            transfer.analyze_handler(self.sqs_event(self.sqs.messages["analyze"][0]), None)
-        self.assertIn("PricingCliff prompt_tokens=101000", logs.output[0])
 
     def test_abandoned_chunk_moves_to_dead_letter_queue_and_is_reported(self):
         transfer.transfer_handler({"source_key": self.source_key}, None)
@@ -297,6 +335,205 @@ class TransferTest(unittest.TestCase):
                 self.assertEqual(transfer.analyze_handler(event, None), {"batchItemFailures": []})
         self.assertEqual(len(self.sqs.messages["dlq"]), 1)
 
+    def populate_chunks(self, count):
+        for number in range(len(self.chunks) + 1, count + 1):
+            body = f"> Source: {self.source_key}\n\n## Topic {number}\n\nText.".encode()
+            digest = hashlib.sha256(body).hexdigest()
+            key = f"{self.prefix}chunk-{number:06d}-{digest}.md"
+            version = self.s3.put_object("staging", key, body, "text/markdown")["VersionId"]
+            self.chunks.append({"key": key, "version_id": version, "sha256": digest})
+
+    def test_batch_and_flex_routing_boundaries(self):
+        self.populate_chunks(250)
+        all_chunks = self.chunks[:]
+        for count in (99, 100, 101, 200, 250):
+            with self.subTest(count=count):
+                self.chunks = all_chunks[:count]
+                self.publish_manifest()
+                self.sqs.messages.clear()
+                result = transfer.transfer_handler({"source_key": self.source_key}, None)
+                self.assertEqual(result["batch"], count // 100 * 100)
+                self.assertEqual(result["flex"], count % 100)
+                self.assertEqual(len(self.sqs.messages.get("batch-queue", [])), count // 100)
+                self.assertEqual(len(self.sqs.messages.get("analyze", [])), count % 100)
+
+    def test_batch_routing_excludes_current_analyses(self):
+        self.populate_chunks(101)
+        self.analyzed(self.chunks[0])
+        self.analyzed(self.chunks[1])
+        self.publish_manifest()
+        result = transfer.transfer_handler({"source_key": self.source_key}, None)
+        self.assertEqual((result["batch"], result["flex"], result["skipped"]), (0, 99, 2))
+        self.assertNotIn("batch-queue", self.sqs.messages)
+
+    def test_batch_does_not_start_when_tracking_is_about_to_expire(self):
+        self.populate_chunks(100)
+        self.publish_manifest()
+        result = transfer.transfer_handler({"source_key": self.source_key}, None)
+        message = self.sqs.messages["batch-queue"][0]
+        self.dynamodb.items[(result["run"], "RUN")]["expires"] = {"N": "0"}
+        with self.assertRaisesRegex(RuntimeError, "expires too soon"):
+            transfer.analyze_batch(message)
+        self.assertEqual(self.batch.calls, [])
+
+    def test_completed_manifest_can_be_verified_after_tracking_expires(self):
+        result = transfer.transfer_handler({"source_key": self.source_key}, None)
+        for chunk in self.chunks:
+            self.analyzed(chunk)
+        del self.dynamodb.items[(result["run"], "RUN")]
+        with patch.object(transfer.time, "time", return_value=10**11):
+            resumed = transfer.transfer_handler({"source_key": self.source_key}, None)
+        self.assertEqual(resumed["queued"], 0)
+        self.assertEqual(len(self.sqs.messages["verify"]), 1)
+
+    def test_batch_recovery_uses_new_job_and_never_flex(self):
+        self.populate_chunks(100)
+        self.publish_manifest()
+        result = transfer.transfer_handler({"source_key": self.source_key}, None)
+        message = self.sqs.messages["batch-queue"][0]
+        with self.assertRaises(transfer.RetryLater):
+            transfer.analyze_batch(message)
+        call = self.batch.calls[0]
+        self.assertEqual(call["modelId"], MODEL)
+        self.assertEqual(call["modelInvocationType"], "Converse")
+        input_key = call["inputDataConfig"]["s3InputDataConfig"]["s3Uri"].split("batch/", 1)[1]
+        first = json.loads(self.s3.objects[("batch", input_key)]["body"].splitlines()[0])
+        self.assertEqual(first["modelInput"]["system"], [{"text": transfer.SYSTEM_PROMPT}])
+        self.assertEqual(first["modelInput"]["additionalModelRequestFields"],
+                         {"reasoningConfig": {"type": "disabled"}})
+        job_id = hashlib.sha256(f"{message['run']}\n{message['offset']}".encode()).hexdigest()
+        records = [json.dumps({"recordId": str(i), "error": {"message": "failed"}})
+                   for i in reversed(range(100))]
+        self.s3.put_object("batch", f"jobs/{job_id}/output/input.jsonl.out",
+                           "\n".join(records).encode(), "application/jsonl")
+        self.batch.status = "Failed"
+        with self.assertLogs(transfer.logger, "ERROR"):
+            transfer.analyze_batch(message)
+        self.assertEqual(self.dynamodb.items[(result["run"], "RUN")]["done"]["N"], "100")
+        with self.assertLogs(transfer.logger, "ERROR"):
+            self.assertEqual(transfer.verify(self.manifest_key)["missing"], 100)
+        retry = transfer.transfer_handler({"retry_batch": self.source_key, "attempt": 1}, None)
+        self.assertEqual(retry, {"queued": 100, "batch": 100, "flex": 0, "attempt": 1})
+        retry_message = self.sqs.messages["batch-queue"][-1]
+        self.assertNotEqual(message["offset"], retry_message["offset"])
+        self.assertNotIn("analyze", self.sqs.messages)
+        transfer.transfer_handler({"retry_batch": self.source_key, "attempt": 1}, None)
+        self.assertEqual(self.sqs.messages["batch-queue"][-1], retry_message)
+        self.batch.status = "InProgress"
+        with self.assertRaises(transfer.RetryLater):
+            transfer.analyze_batch(retry_message)
+        self.assertNotEqual(self.batch.calls[-1]["clientRequestToken"], call["clientRequestToken"])
+        retry_id = hashlib.sha256(
+            f"{retry_message['run']}\n{retry_message['offset']}".encode()
+        ).hexdigest()
+        response = {
+            "stopReason": "end_turn",
+            "output": {"message": {"content": [{"text": "### Topic\n\nDetail."}]}},
+        }
+        records = [json.dumps({"recordId": str(i), "modelOutput": response})
+                   for i in reversed(range(100))]
+        self.s3.put_object("batch", f"jobs/{retry_id}/output/input.jsonl.out",
+                           "\n".join(records).encode(), "application/jsonl")
+        self.batch.status = "Completed"
+        transfer.analyze_batch(retry_message)
+        self.assertEqual(transfer.verify(self.manifest_key)["status"], "verified")
+
+    def test_partial_batch_failure_automatically_retries_with_flex(self):
+        self.populate_chunks(100)
+        self.publish_manifest()
+        transfer.transfer_handler({"source_key": self.source_key}, None)
+        message = self.sqs.messages["batch-queue"][0]
+        with self.assertRaises(transfer.RetryLater):
+            transfer.analyze_batch(message)
+        job_id = hashlib.sha256(f"{message['run']}\n{message['offset']}".encode()).hexdigest()
+        response = {
+            "stopReason": "end_turn",
+            "output": {"message": {"content": [{"text": "### Topic\n\nDetail."}]}},
+        }
+        records = [json.dumps({"recordId": str(i), "modelOutput": response}) for i in range(99)]
+        self.s3.put_object("batch", f"jobs/{job_id}/output/input.jsonl.out",
+                           "\n".join(records).encode(), "application/jsonl")
+        self.batch.status = "PartiallyCompleted"
+        with self.assertLogs(transfer.logger, "ERROR"):
+            transfer.analyze_batch(message)
+        verify_message = self.sqs.messages["verify"][0]
+        with self.assertLogs(transfer.logger, "ERROR"):
+            transfer.verify_handler(self.sqs_event(verify_message), None)
+            transfer.verify_handler(self.sqs_event(verify_message), None)
+        self.assertEqual(len(self.sqs.messages["analyze"]), 1)
+        self.assertEqual(self.sqs.messages["analyze"][0]["chunk"], self.chunks[99])
+        transfer.analyze_handler(self.sqs_event(self.sqs.messages["analyze"][0]), None)
+        self.assertEqual(transfer.verify(self.manifest_key)["status"], "verified")
+
+    def test_batch_recovery_routes_full_groups_and_remainder(self):
+        self.populate_chunks(101)
+        self.publish_manifest()
+        result = transfer.transfer_handler({"source_key": self.source_key}, None)
+        self.sqs.messages.clear()
+        self.s3.put_object(
+            "batch", f"recovery/{result['run']}/job.json", json.dumps(self.chunks).encode(),
+            "application/json",
+        )
+        retry = transfer.retry_failed(self.source_key, 1)
+        self.assertEqual(retry, {"queued": 101, "batch": 100, "flex": 1, "attempt": 1})
+        self.assertEqual(len(self.sqs.messages["batch-queue"][0]["chunks"]), 100)
+        self.assertEqual(len(self.sqs.messages["analyze"]), 1)
+
+    def test_automatic_recovery_retries_failed_queue_send(self):
+        result = transfer.transfer_handler({"source_key": self.source_key}, None)
+        self.sqs.messages.clear()
+        self.s3.put_object(
+            "batch", f"recovery/{result['run']}/job.json", json.dumps(self.chunks).encode(),
+            "application/json",
+        )
+        with patch.object(self.sqs, "send_message_batch",
+                          return_value={"Failed": [{"Id": "0", "Message": "unavailable"}]}):
+            with self.assertRaisesRegex(RuntimeError, "Failed to queue Flex recovery"):
+                transfer.retry_failed(self.source_key, 1, automatic=True)
+        self.assertNotIn((result["run"], "AUTO_RECOVERY"), self.dynamodb.items)
+        self.assertEqual(transfer.retry_failed(self.source_key, 1, automatic=True)["flex"], 3)
+        self.assertEqual(transfer.retry_failed(self.source_key, 1, automatic=True)["status"],
+                         "already_queued")
+
+    def test_automatic_recovery_skips_superseded_manifest(self):
+        result = transfer.transfer_handler({"source_key": self.source_key}, None)
+        self.sqs.messages.clear()
+        self.publish_manifest()
+        self.assertEqual(
+            transfer.retry_failed(self.source_key, 1, manifest_version=result["manifest_version"],
+                                  automatic=True)["status"],
+            "superseded",
+        )
+        self.assertEqual(self.sqs.messages, {})
+
+    def test_batch_polling_does_not_count_as_failure(self):
+        self.populate_chunks(100)
+        self.publish_manifest()
+        transfer.transfer_handler({"source_key": self.source_key}, None)
+        message = self.sqs.messages["batch-queue"][0]
+        event = self.sqs_event(message)
+        event["Records"][0]["attributes"] = {"ApproximateReceiveCount": "20"}
+        with patch.dict(os.environ, {"FAILURE_LIMIT": "3", "DEAD_LETTER_QUEUE_URL": "dlq"}):
+            self.assertEqual(transfer.batch_handler(event, None),
+                             {"batchItemFailures": [{"itemIdentifier": "0"}]})
+            self.batch.error = ClientError(
+                {"Error": {"Code": "ServiceQuotaExceededException", "Message": "busy"}}, "GetJob",
+            )
+            self.assertEqual(transfer.batch_handler(event, None),
+                             {"batchItemFailures": [{"itemIdentifier": "0"}]})
+            self.batch.error = ClientError(
+                {"Error": {"Code": "AccessDeniedException", "Message": "denied"}}, "GetJob",
+            )
+            with self.assertRaises(ClientError):
+                transfer.batch_handler(event, None)
+            self.assertNotIn("dlq", self.sqs.messages)
+            with self.assertRaises(ClientError):
+                transfer.batch_handler(event, None)
+            with self.assertLogs(transfer.logger, "ERROR"):
+                self.assertEqual(transfer.batch_handler(event, None), {"batchItemFailures": []})
+            self.assertEqual(self.sqs.messages["dlq"], [message])
+            self.assertEqual(transfer.retry_failed(self.source_key, 1)["queued"], 100)
+
 
 class TransferStackTest(unittest.TestCase):
     def test_transfer_resources(self):
@@ -307,26 +544,65 @@ class TransferStackTest(unittest.TestCase):
             coordination_table=coordination.table, coordination_layer=coordination.layer,
         )
         template = Template.from_stack(stack)
+        resources = template.to_json()["Resources"]
+        verify_policy = next(value for key, value in resources.items()
+                             if key.startswith("VerifyFunctionServiceRoleDefaultPolicy"))
+        verify_statements = verify_policy["Properties"]["PolicyDocument"]["Statement"]
+        for action, resource in (("dynamodb:PutItem", "Tracking"),
+                                 ("s3:GetObject*", "Batch"),
+                                 ("sqs:SendMessage", "AnalyzeQueue"),
+                                 ("sqs:SendMessage", "BatchQueue")):
+            self.assertTrue(any(
+                action in statement.get("Action", [])
+                and resource in json.dumps(statement.get("Resource", ""))
+                for statement in verify_statements
+            ), (action, resource))
+        for prefix in ("TransferFunctionServiceRoleDefaultPolicy", "AnalyzeFunctionServiceRoleDefaultPolicy"):
+            policy = next(value for key, value in resources.items() if key.startswith(prefix))
+            statements = policy["Properties"]["PolicyDocument"]["Statement"]
+            self.assertTrue(any(
+                "dynamodb:PutItem" in statement.get("Action", [])
+                and "dynamodb:DeleteItem" in statement.get("Action", [])
+                and "Coordination:ExportsOutput" in json.dumps(statement.get("Resource", ""))
+                for statement in statements
+            ))
         template.has_resource_properties("AWS::S3::Bucket", {
             "VersioningConfiguration": {"Status": "Enabled"},
         })
         template.has_resource_properties("AWS::Lambda::Function", {
             "Handler": "transfer.analyze_handler",
+            "Environment": {"Variables": Match.object_like({
+                "MODEL_ID": MODEL, "MAX_OUTPUT_TOKENS": "32000",
+            })},
+        })
+        template.has_resource_properties("AWS::Lambda::Function", {
+            "Handler": "transfer.batch_handler",
             "Environment": {"Variables": Match.object_like({"MODEL_ID": MODEL})},
         })
         template.has_resource_properties("AWS::Lambda::EventSourceMapping", {
             "ScalingConfig": {"MaximumConcurrency": 50},
+        })
+        template.has_resource_properties("AWS::Lambda::EventSourceMapping", {
+            "ScalingConfig": {"MaximumConcurrency": 2},
+        })
+        template.has_resource_properties("AWS::IAM::Policy", {
+            "PolicyDocument": {"Statement": Match.array_with([Match.object_like({
+                "Action": "bedrock:CreateModelInvocationJob",
+            }), Match.object_like({
+                "Action": "iam:PassRole",
+                "Condition": {"StringEquals": {"iam:PassedToService": "bedrock.amazonaws.com"}},
+            })])},
         })
         template.has_resource_properties("AWS::IAM::Policy", {
             "PolicyDocument": {"Statement": Match.array_with([Match.object_like({
                 "Action": "bedrock:InvokeModel",
                 "Resource": Match.array_with([
                     Match.object_like({"Fn::Join": Match.array_with([Match.array_with([
-                        ":inference-profile/global.anthropic.claude-haiku-5-5",
+                        ":inference-profile/global.amazon.nova-2-lite-v1:0",
                     ])])}),
                     Match.object_like({"Fn::Join": ["", [
                         "arn:", {"Ref": "AWS::Partition"},
-                        ":bedrock:::foundation-model/anthropic.claude-haiku-5-5",
+                        ":bedrock:::foundation-model/amazon.nova-2-lite-v1:0",
                     ]]}),
                 ]),
             })])},
