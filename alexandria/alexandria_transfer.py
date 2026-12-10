@@ -25,13 +25,15 @@ class AlexandriaTransferStack(Stack):
     def __init__(
         self, scope: Construct, construct_id: str, *, staging_bucket_name: str,
         coordination_table: dynamodb.ITable, coordination_layer: lambda_.ILayerVersion,
-        analyze_concurrency: int = 50, max_output_tokens: int = 32000, **kwargs
+        analyze_concurrency: int = 50, max_output_tokens: int = 32000,
+        review_staging_bucket_name: str | None = None, **kwargs
     ) -> None:
         super().__init__(scope, construct_id, **kwargs)
 
         staging = s3.Bucket.from_bucket_name(self, "Staging", staging_bucket_name)
+        review_mode = review_staging_bucket_name is not None
         analyzed = s3.Bucket(
-            self, "Analyzed",
+            self, "Reviewed" if review_mode else "Analyzed",
             block_public_access=s3.BlockPublicAccess.BLOCK_ALL,
             encryption=s3.BucketEncryption.S3_MANAGED,
             enforce_ssl=True,
@@ -40,6 +42,12 @@ class AlexandriaTransferStack(Stack):
             lifecycle_rules=[s3.LifecycleRule(noncurrent_version_expiration=Duration.days(7))],
         )
         self.analyzed_bucket_name = analyzed.bucket_name
+        if review_mode:
+            self.reviewed_bucket_name = analyzed.bucket_name
+            source_staging = s3.Bucket.from_bucket_name(
+                self, "SourceStaging", review_staging_bucket_name,
+            )
+            pdf_table = dynamodb.Table.from_table_name(self, "PdfTable", "pdf")
         batch_bucket = s3.Bucket(
             self, "Batch",
             block_public_access=s3.BlockPublicAccess.BLOCK_ALL,
@@ -121,10 +129,17 @@ class AlexandriaTransferStack(Stack):
             function = lambda_.Function(
                 self, f"{name}Function",
                 runtime=lambda_.Runtime.PYTHON_3_13,
-                handler=handler,
+                handler=handler.replace("transfer.", "transfer.transfer.") if review_mode else handler,
                 code=lambda_.Code.from_asset(
-                    str(Path(__file__).parent.parent / "transfer"),
-                    exclude=["__pycache__", "*.pyc"],
+                    str(Path(__file__).parent.parent if review_mode
+                        else Path(__file__).parent.parent / "transfer"),
+                    exclude=(
+                        [".git", "cdk.out", ".venv", "**/__pycache__", "tests", "alexandria",
+                         "cleanup", "coordination", "download", "output", "processing",
+                         "staging", "README.md", "LICENSE", "app.py", "cdk.json",
+                         "requirements.txt"]
+                        if review_mode else ["__pycache__", "*.pyc"]
+                    ),
                 ),
                 timeout=Duration.minutes(15),
                 memory_size=1024,
@@ -147,6 +162,12 @@ class AlexandriaTransferStack(Stack):
             )
             staging.grant_read(function)
             analyzed.grant_read(function)
+            if review_mode:
+                function.add_environment("REVIEW_MODE", "1")
+                function.add_environment("SOURCE_STAGING_BUCKET", source_staging.bucket_name)
+                function.add_environment("PDF_TABLE", pdf_table.table_name)
+                source_staging.grant_read(function)
+                pdf_table.grant_read_data(function)
             functions[name] = function
 
         transfer, analyze, batch, verify = (
@@ -160,6 +181,10 @@ class AlexandriaTransferStack(Stack):
         coordination_table.grant_read_write_data(analyze)
         batch_bucket.grant_read_write(transfer)
         batch_bucket.grant_read_write(batch)
+        if review_mode:
+            batch_bucket.grant_read(analyze, "split-review/*")
+            batch_bucket.grant_put(analyze, "split-review/*")
+            queues["Analyze"].grant_send_messages(batch)
         batch_bucket.grant_read(verify)
         queues["Analyze"].grant_send_messages(transfer)
         queues["Batch"].grant_send_messages(transfer)
@@ -206,13 +231,17 @@ class AlexandriaTransferStack(Stack):
         verify.add_event_source(event_sources.SqsEventSource(
             queues["Verify"], batch_size=1, report_batch_item_failures=True,
         ))
-        staging.add_event_notification(
-            s3.EventType.OBJECT_CREATED,
-            notifications.SqsDestination(queues["Transfer"]),
-            s3.NotificationKeyFilter(suffix="__manifest.json"),
-        )
+        if review_mode:
+            self.review_queue = queues["Transfer"]
+        else:
+            staging.add_event_notification(
+                s3.EventType.OBJECT_CREATED,
+                notifications.SqsDestination(queues["Transfer"]),
+                s3.NotificationKeyFilter(suffix="__manifest.json"),
+            )
 
-        CfnOutput(self, "AnalyzedBucketName", value=analyzed.bucket_name)
+        CfnOutput(self, "ReviewedBucketName" if review_mode else "AnalyzedBucketName",
+                  value=analyzed.bucket_name)
         CfnOutput(self, "BatchBucketName", value=batch_bucket.bucket_name)
         CfnOutput(self, "TransferFunctionName", value=transfer.function_name)
         CfnOutput(self, "VerifyFunctionName", value=verify.function_name)

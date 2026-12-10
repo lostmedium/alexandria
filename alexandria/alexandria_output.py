@@ -18,13 +18,15 @@ from constructs import Construct
 
 class AlexandriaOutputStack(Stack):
     def __init__(
-        self, scope: Construct, construct_id: str, *, analyzed_bucket_name: str,
+        self, scope: Construct, construct_id: str, *, reviewed_bucket_name: str,
+        analyzed_bucket_name: str,
         staging_bucket_name: str, coordination_table: dynamodb.ITable,
-        coordination_layer: lambda_.ILayerVersion, **kwargs
+        coordination_layer: lambda_.ILayerVersion, review_queue: sqs.IQueue, **kwargs
     ) -> None:
         super().__init__(scope, construct_id, **kwargs)
 
         analyzed = s3.Bucket.from_bucket_name(self, "Analyzed", analyzed_bucket_name)
+        reviewed = s3.Bucket.from_bucket_name(self, "Reviewed", reviewed_bucket_name)
         staging = s3.Bucket.from_bucket_name(self, "Staging", staging_bucket_name)
         output = s3.Bucket(
             self, "Output",
@@ -64,17 +66,24 @@ class AlexandriaOutputStack(Stack):
             layers=[coordination_layer],
             environment={
                 "ANALYZED_BUCKET": analyzed.bucket_name,
+                "REVIEWED_BUCKET": reviewed.bucket_name,
                 "STAGING_BUCKET": staging.bucket_name,
                 "OUTPUT_BUCKET": output.bucket_name,
                 "COORDINATION_TABLE": coordination_table.table_name,
             },
         )
         analyzed.grant_read(assemble)
+        reviewed.grant_read(assemble)
         staging.grant_read(assemble)
         output.grant_put(assemble)
         coordination_table.grant_read_write_data(assemble)
         assemble.add_event_source(event_sources.SqsEventSource(queue, batch_size=1))
         analyzed.add_event_notification(
+            s3.EventType.OBJECT_CREATED,
+            notifications.SqsDestination(review_queue),
+            s3.NotificationKeyFilter(suffix="__manifest.json"),
+        )
+        reviewed.add_event_notification(
             s3.EventType.OBJECT_CREATED,
             notifications.SqsDestination(queue),
             s3.NotificationKeyFilter(suffix="__manifest.json"),

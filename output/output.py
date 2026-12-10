@@ -27,7 +27,7 @@ def manifest_key_for(source_key):
 
 def read_manifest(key, version):
     body = s3.get_object(
-        Bucket=os.environ["ANALYZED_BUCKET"], Key=key, VersionId=version,
+        Bucket=os.environ["REVIEWED_BUCKET"], Key=key, VersionId=version,
     )["Body"]
     try:
         return json.loads(body.read())
@@ -49,7 +49,7 @@ def ordered_chunks(manifest, key):
         match = pattern.fullmatch(chunk["key"])
         if (not match or not chunk.get("version_id")
                 or not re.fullmatch(r"[0-9a-f]{64}", str(chunk.get("sha256", "")))):
-            raise ValueError(f"Invalid analyzed chunk in {key}")
+            raise ValueError(f"Invalid reviewed chunk in {key}")
         position = tuple(map(int, match.groups()))
         if position in ordered:
             raise ValueError(f"Duplicate chunk position in {key}: {position}")
@@ -66,23 +66,109 @@ def content(raw):
     if index and index < len(lines) and not lines[index].strip():
         index += 1
     result = "".join(lines[index:])
-    return "" if result.strip() == NO_CONTENT else result
+    return "" if not result.strip() or result.strip() == NO_CONTENT else result
+
+
+def review_issues(bucket, chunk):
+    if not chunk.get("report_key") or not chunk.get("report_version"):
+        raise ValueError(f"Reviewed chunk has no issue report: {chunk['key']}")
+    body = s3.get_object(
+        Bucket=bucket, Key=chunk["report_key"], VersionId=chunk["report_version"],
+    )["Body"]
+    try:
+        report = json.loads(body.read())
+    finally:
+        body.close()
+    issues = report.get("issues")
+    if not isinstance(issues, list) or any(
+        not ((isinstance(issue, str) and issue.strip())
+             or (isinstance(issue, dict)
+                 and isinstance(issue.get("description"), str) and issue["description"].strip()
+                 and isinstance(issue.get("quote"), str)))
+        for issue in issues
+    ):
+        raise ValueError(f"Invalid issue report: {chunk['key']}")
+    return [
+        {"description": issue, "quote": ""} if isinstance(issue, str) else issue
+        for issue in issues
+    ]
+
+
+def mark_reviews(text, issues, number):
+    if not issues:
+        return text, number
+    fence = None
+    fenced = []
+    offset = 0
+    for line in text.splitlines(keepends=True):
+        marker = re.match(r"^ {0,3}(`{3,}|~{3,})", line)
+        if marker:
+            if fence is None:
+                fence = (marker[1], offset)
+            elif marker[1][0] == fence[0][0] and len(marker[1]) >= len(fence[0]):
+                fenced.append((fence[1], offset + len(line)))
+                fence = None
+        offset += len(line)
+    if fence:
+        fenced.append((fence[1], len(text)))
+    spans = {}
+    for issue in issues:
+        quote = issue["quote"]
+        if not quote or text.count(quote) != 1:
+            spans = {}
+            break
+        position = text.index(quote)
+        start = text.rfind("\n\n", 0, position) + 2
+        if start == 1:
+            start = 0
+        end = text.find("\n\n", position + len(quote))
+        end = len(text) if end < 0 else end
+        if (any(start < right and end > left for left, right in fenced)
+                or any("|" in line for line in text[start:end].splitlines())):
+            spans = {}
+            break
+        spans.setdefault((start, end), []).append(issue["description"])
+    if not spans:
+        spans = {(0, len(text)): [issue["description"] for issue in issues]}
+    ordered = sorted(spans.items())
+    if any(ordered[i][0][1] > ordered[i + 1][0][0] for i in range(len(ordered) - 1)):
+        ordered = [((0, len(text)), [issue["description"] for issue in issues])]
+    result = []
+    cursor = 0
+    for (start, end), descriptions in ordered:
+        number += 1
+        notes = "\n".join(f"> {line}" for item in descriptions for line in item.splitlines())
+        result.append(text[cursor:start])
+        result.append(f"> **Review {number} starts:**\n{notes}\n\n")
+        result.append(text[start:end].rstrip("\n"))
+        result.append(f"\n\n> **Review {number} ends.**")
+        cursor = end
+    result.append(text[cursor:])
+    return "".join(result), number
 
 
 def assemble(key, version=None):
-    analyzed_bucket = os.environ["ANALYZED_BUCKET"]
-    current = s3.head_object(Bucket=analyzed_bucket, Key=key).get("VersionId")
+    reviewed_bucket = os.environ["REVIEWED_BUCKET"]
+    current = s3.head_object(Bucket=reviewed_bucket, Key=key).get("VersionId")
     if not current:
-        raise RuntimeError(f"Analyzed manifest has no version ID: {key}")
+        raise RuntimeError(f"Reviewed manifest has no version ID: {key}")
     if version and version != current:
-        logger.info("Skipping superseded analyzed manifest %s", key)
+        logger.info("Skipping superseded reviewed manifest %s", key)
         return {"status": "superseded"}
     manifest = read_manifest(key, current)
     source_key = manifest["source_key"]
     if manifest_key_for(source_key) != key:
         raise ValueError(f"Manifest does not match source key: {key}")
     with coordination.locked(coordination.source_id(source_key)):
-        if s3.head_object(Bucket=analyzed_bucket, Key=key).get("VersionId") != current:
+        if s3.head_object(Bucket=reviewed_bucket, Key=key).get("VersionId") != current:
+            return {"status": "superseded"}
+        analyzed_version = s3.head_object(
+            Bucket=os.environ["ANALYZED_BUCKET"], Key=key,
+        ).get("VersionId")
+        if not analyzed_version:
+            raise RuntimeError(f"Analyzed manifest has no version ID: {key}")
+        if analyzed_version != manifest["analyzed_manifest_version"]:
+            logger.info("Skipping reviewed manifest for superseded analysis %s", key)
             return {"status": "superseded"}
         staging_version = s3.head_object(
             Bucket=os.environ["STAGING_BUCKET"], Key=key,
@@ -90,28 +176,37 @@ def assemble(key, version=None):
         if not staging_version:
             raise RuntimeError(f"Staging manifest has no version ID: {key}")
         if staging_version != manifest["staging_manifest_version"]:
-            logger.info("Skipping analyzed manifest for superseded staging manifest %s", key)
+            logger.info("Skipping reviewed manifest for superseded staging manifest %s", key)
             return {"status": "superseded"}
         chunks = ordered_chunks(manifest, key)
+        title = manifest["chapter_title"]
+        if not isinstance(title, str) or not title.strip() or "\n" in title or "\r" in title:
+            raise ValueError(f"Invalid chapter title in {key}")
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "assembled.md"
             with path.open("wb") as target:
-                written = False
+                target.write(f"## {title}\n".encode("utf-8"))
+                written = True
+                review_number = 0
                 for chunk in chunks:
                     body = s3.get_object(
-                        Bucket=analyzed_bucket, Key=chunk["key"], VersionId=chunk["version_id"],
+                        Bucket=reviewed_bucket, Key=chunk["key"], VersionId=chunk["version_id"],
                     )["Body"]
                     try:
                         raw = body.read()
                     finally:
                         body.close()
                     if hashlib.sha256(raw).hexdigest() != chunk["sha256"]:
-                        raise ValueError(f"Analyzed chunk does not match manifest hash: {chunk['key']}")
+                        raise ValueError(f"Reviewed chunk does not match manifest hash: {chunk['key']}")
                     part = content(raw)
+                    issues = review_issues(reviewed_bucket, chunk)
+                    part, review_number = mark_reviews(part, issues, review_number)
                     if part:
                         if written:
                             target.write(b"\n")
                         target.write(part.encode("utf-8"))
+                        if not part.endswith("\n"):
+                            target.write(b"\n")
                         written = True
             output_key = source_key + ".md"
             s3.upload_file(
@@ -121,7 +216,7 @@ def assemble(key, version=None):
                     "Metadata": {"manifest-version": current},
                 },
             )
-    logger.info("Assembled %d analyzed chunks into %s", len(chunks), output_key)
+    logger.info("Assembled %d reviewed chunks into %s", len(chunks), output_key)
     return {"status": "assembled", "key": output_key, "chunks": len(chunks)}
 
 
@@ -136,6 +231,6 @@ def lambda_handler(event, context):
         for record in body["Records"]:
             obj = record["s3"]["object"]
             if not obj.get("versionId"):
-                raise ValueError("Analyzed manifest event has no version ID")
+                raise ValueError("Reviewed manifest event has no version ID")
             results.append(assemble(unquote_plus(obj["key"]), obj["versionId"]))
     return results

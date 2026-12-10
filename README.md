@@ -3,46 +3,15 @@
 Alexandria downloads PDFs, converts them to Markdown, and prepares chunks for
 AI processing. It stages a completed PDF's chunks and a manifest in S3, then
 analyzes every staged chunk with Amazon Nova 2 Lite on Amazon Bedrock and writes
-the verified results to an analyzed bucket. It assembles the verified chunks
-into one Markdown file per PDF in an output bucket.
+the verified results to an analyzed bucket. A second Nova review compares each
+analysis with its staged source and writes verified results to a reviewed bucket.
+It assembles the reviewed chunks into one Markdown chapter per PDF in an output
+bucket.
 
 The downloader checks each PDF's RSS feed daily at 00:00 UTC. S3 events and SQS
 queues start processing when a PDF is uploaded. Staging runs after all parts of
 that PDF have been chunked, rather than on a schedule. Analysis runs after
 staging publishes that PDF's manifest.
-
-## Data flow
-
-```mermaid
-flowchart TD
-    A[PDF sources and RSS feeds] --> B[Download Lambda]
-    B --> C[(Downloads bucket: PDFs)]
-    C -->|S3 event and SQS| D[Split PDF]
-    D --> E[(Parts bucket: PDF parts)]
-    E -->|S3 event and SQS| F[Convert to Markdown]
-    F --> G[(Markdown bucket)]
-    G -->|S3 event and SQS| H[Chunk Markdown]
-    H --> I[(Chunks bucket)]
-    I -->|Completion marker and SQS| J[Stage completed PDF]
-    J --> K[(Staging bucket: chunks and manifest)]
-    K -->|Manifest event and SQS| L[Transfer: select pending chunks]
-    L -->|Complete groups of 100| M[Batch queue and worker]
-    M --> N[(Batch bucket: input JSONL)]
-    N --> O[Bedrock Nova 2 Lite: batch]
-    O --> P[(Batch bucket: raw output)]
-    P --> Q[Validate and save results]
-    L -->|Remaining 0–99| R[Flex queue and worker]
-    R --> S[Bedrock Nova 2 Lite: Flex]
-    S --> Q
-    Q --> T[(Analyzed bucket: edited Markdown chunks)]
-    T --> U[Verify all manifest chunks]
-    U -->|Complete| V[(Analyzed bucket: verified manifest)]
-    V -->|Manifest event and SQS| W[Assemble chunks in order]
-    W --> X[(Output bucket: complete Markdown)]
-```
-
-The analyzed bucket contains the Nova-edited chunks under their staged keys.
-The output bucket contains the assembled Markdown files.
 
 ## Deployment
 
@@ -54,10 +23,10 @@ Docker daemon for the processing images. Install the Python dependencies with
 ```sh
 cdk deploy AlexandriaDynamodbStack AlexandriaCoordinationStack \
   AlexandriaDownloadStack AlexandriaProcessingStack AlexandriaCleanupStack \
-  AlexandriaStagingStack AlexandriaTransferStack AlexandriaOutputStack
+  AlexandriaStagingStack AlexandriaTransferStack AlexandriaReviewStack AlexandriaOutputStack
 ```
 
-Deploy outside the download schedule. The cleanup, staging, transfer and output
+Deploy outside the download schedule. The cleanup, staging, transfer, review and output
 stacks must be ready before the downloader runs. The `pdf` table is retained when its stack is
 deleted; handle any retained table before creating a replacement with the same
 name.
@@ -294,6 +263,38 @@ lists each chunk's key, analyzed version ID, source SHA-256 and output SHA-256,
 plus the staging manifest version, model ID and prompt hash. If any chunk is
 missing, verification logs `AnalysisIncomplete` and does not write a manifest.
 
+### Review
+
+A verified analyzed manifest starts review. Each reviewed chunk is paired with
+its exact staged source version and analyzed version; both hashes are checked
+before the model is called. The PDF table record's `name` supplies the chapter
+title. A missing record or title fails the review rather than inventing one.
+
+Review uses Nova 2 Lite with medium extended thinking. For each PDF, groups of
+100 pending chunks use batch inference and the remainder use Flex, with the
+same retries and recovery as analysis. Review allows up to 64,000 output tokens;
+reasoning tokens count toward this limit and incur charges. Truncated reviews
+are split at safe draft boundaries and retried with Flex; completed parts are
+cached so retries do not repeat them. Each split part receives the complete
+source for context, so the resulting fragment is flagged for a completeness
+and boundary check. An unsplittable fragment fails rather than publishing a
+truncated response. The model returns a Markdown fragment
+and a list of unresolved issues. Fragments are stored under their chunk keys
+in the versioned reviewed bucket. Issue reports are stored under `reports/`
+in that bucket and referenced by version in the reviewed manifest; issues are
+also logged as `ReviewIssues`.
+
+The review verifier publishes its manifest only after every chunk has a current
+review. It retains the staging and analyzed manifest versions, chapter title,
+reviewed chunk versions, hashes and report versions. A missing or failed review
+prevents publication; monitor the review queues, dead-letter queues and logs.
+Automated review can still miss mistakes, and it cannot recover content absent
+from PDF extraction.
+
+Existing analyzed manifests do not generate events when review is deployed. To
+start review for an existing PDF, invoke the review stack's
+`TransferFunctionName` output with `{"source_key": "guides/My guide.pdf"}`.
+
 ### Assembled output
 
 The output bucket is named `alexandria-output-<account-id>-<region>` and is
@@ -301,14 +302,18 @@ also returned as the `OutputBucketName` stack output. Each PDF is assembled as
 `<source PDF key>.md`: for example, `guides/My guide.pdf.md`. A project with S3
 read access can reference that bucket and key directly.
 
-Publishing a verified analyzed manifest starts assembly through SQS. The
-assembler reads its exact chunk versions, verifies their hashes, sorts by part
-and chunk number, and removes only the generated provenance headers and
-no-content markers. It joins the remaining Markdown without another model call.
-It skips superseded manifests and preserves the previous output if assembly
-fails. Output objects are versioned; noncurrent versions expire after seven
-days. The Lambda has a 15-minute timeout and 10 GiB of temporary storage.
-Monitor the output dead-letter queue and redrive failed messages.
+Publishing a verified reviewed manifest starts assembly through SQS. The
+assembler reads its exact reviewed chunk versions, verifies their hashes, sorts
+by part and chunk number, and adds one chapter heading using the PDF's `name`.
+For each reported issue, numbered `Review N starts` and `Review N ends`
+markers surround the paragraph containing the model's unique exact quote, with
+the issue text at the start. If the quote is missing, ambiguous, or in a code
+block or table, the markers surround the entire fragment instead.
+It skips superseded staging, analyzed and reviewed manifests and preserves the
+previous output if assembly fails. Output objects are versioned; noncurrent
+versions expire after seven days. The Lambda has a 15-minute timeout and 10 GiB
+of temporary storage. Monitor the output dead-letter queue and redrive failed
+messages.
 
 Deployment does not generate events for existing manifests. To assemble an
 already verified PDF, invoke the output function named in the
@@ -445,3 +450,39 @@ ignored. A failed download leaves the prior staging manifest intact, while the
 old PDF version is blocked from being processed as a new update.
 
 Run local tests with `python -m unittest discover -s tests`.
+
+## Data flow
+
+```mermaid
+flowchart TD
+    A[PDF sources and RSS feeds] --> B[Download Lambda]
+    B --> C[(Downloads bucket: PDFs)]
+    C -->|S3 event and SQS| D[Split PDF]
+    D --> E[(Parts bucket: PDF parts)]
+    E -->|S3 event and SQS| F[Convert to Markdown]
+    F --> G[(Markdown bucket)]
+    G -->|S3 event and SQS| H[Chunk Markdown]
+    H --> I[(Chunks bucket)]
+    I -->|Completion marker and SQS| J[Stage completed PDF]
+    J --> K[(Staging bucket: chunks and manifest)]
+    K -->|Manifest event and SQS| L[Transfer: select pending chunks]
+    L -->|Complete groups of 100| M[Batch queue and worker]
+    M --> N[(Batch bucket: input JSONL)]
+    N --> O[Bedrock Nova 2 Lite: batch]
+    O --> P[(Batch bucket: raw output)]
+    P --> Q[Validate and save results]
+    L -->|Remaining 0–99| R[Flex queue and worker]
+    R --> S[Bedrock Nova 2 Lite: Flex]
+    S --> Q
+    Q --> T[(Analyzed bucket: edited Markdown chunks)]
+    T --> U[Verify all manifest chunks]
+    U -->|Complete| V[(Analyzed bucket: verified manifest)]
+    V -->|Manifest event and SQS| Y[Review staged source and analyzed chunks]
+    Y --> Z[(Reviewed bucket: chunks, reports and verified manifest)]
+    Z -->|Manifest event and SQS| W[Assemble chunks in order]
+    W --> X[(Output bucket: complete Markdown)]
+```
+
+The analyzed bucket contains the Nova-edited chunks under their staged keys.
+The reviewed bucket contains reviewed chunks and issue reports. The output
+bucket contains the assembled chapters.

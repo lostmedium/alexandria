@@ -11,6 +11,7 @@ from alexandria.alexandria_cleanup import AlexandriaCleanupStack
 from alexandria.alexandria_staging import AlexandriaStagingStack
 from alexandria.alexandria_coordination import AlexandriaCoordinationStack
 from alexandria.alexandria_transfer import AlexandriaTransferStack
+from alexandria.alexandria_review import AlexandriaReviewStack
 from alexandria.alexandria_output import AlexandriaOutputStack
 
 app = cdk.App()
@@ -121,8 +122,25 @@ transfer_stack = AlexandriaTransferStack(
     )
 )
 
+review_stack = AlexandriaReviewStack(
+    app, "AlexandriaReviewStack",
+    analyzed_bucket_name = transfer_stack.analyzed_bucket_name,
+    staging_bucket_name = staging_stack.staging_bucket_name,
+    coordination_table = coordination_stack.table,
+    coordination_layer = coordination_stack.layer,
+    env = cdk.Environment(
+        account = os.getenv('CDK_DEFAULT_ACCOUNT'),
+        region = 'us-east-2'
+    ),
+    synthesizer = cdk.DefaultStackSynthesizer(
+        qualifier = 'lukach'
+    )
+)
+
 AlexandriaOutputStack(
     app, "AlexandriaOutputStack",
+    reviewed_bucket_name = review_stack.reviewed_bucket_name,
+    review_queue = review_stack.review_queue,
     analyzed_bucket_name = transfer_stack.analyzed_bucket_name,
     staging_bucket_name = staging_stack.staging_bucket_name,
     coordination_table = coordination_stack.table,

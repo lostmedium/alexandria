@@ -151,6 +151,13 @@ Amazon SQS does not delete a received message; the consumer must delete it after
 > **Key Takeaway:** Received messages are hidden, not deleted, for the visibility timeout (default 30 seconds, range 0 seconds to 12 hours); consumers must delete them after processing, and a timeout shorter than processing time causes duplicate processing.
 </example>""".replace("{NO_CONTENT}", NO_CONTENT)
 
+if os.environ.get("REVIEW_MODE") == "1":
+    from review import review as review_stage
+
+    SYSTEM_PROMPT = review_stage.SYSTEM_PROMPT
+else:
+    review_stage = None
+
 PROMPT_SHA256 = hashlib.sha256(SYSTEM_PROMPT.encode("utf-8")).hexdigest()
 
 
@@ -201,6 +208,10 @@ def current_manifest(manifest_key, expected_version=None):
                 or chunk["key"] in keys):
             raise ValueError(f"Invalid or duplicate manifest chunk in {manifest_key}")
         keys.add(chunk["key"])
+    if review_stage:
+        manifest = review_stage.prepare_manifest(s3, dynamodb, manifest_key, manifest)
+        if manifest is None:
+            return None, None
     return manifest, version
 
 
@@ -216,10 +227,20 @@ def analysis(chunk):
             or metadata.get("prompt-sha256") != PROMPT_SHA256
             or metadata.get("model-id") != os.environ["MODEL_ID"]):
         return None
-    return {
+    if review_stage and (
+        metadata.get("source-version") != chunk["version_id"]
+        or metadata.get("original-sha256") != chunk["original_sha256"]
+        or not metadata.get("report-key") or not metadata.get("report-version")
+    ):
+        return None
+    result = {
         "key": chunk["key"], "version_id": head.get("VersionId"),
         "source_sha256": chunk["sha256"], "sha256": metadata.get("sha256"),
     }
+    if review_stage:
+        result["report_key"] = metadata["report-key"]
+        result["report_version"] = metadata["report-version"]
+    return result
 
 
 def analyses(chunks):
@@ -316,7 +337,7 @@ def transfer(manifest_key, manifest_version=None):
             "Id": str(index),
             "MessageBody": json.dumps({
                 "run": run, "manifest_key": manifest_key, "manifest_version": version,
-                "chunk": {key: chunk[key] for key in ("key", "version_id", "sha256")},
+                "chunk": chunk,
             }),
         } for index, chunk in enumerate(flex[offset:offset + 10])]
         result = sqs.send_message_batch(QueueUrl=os.environ["ANALYZE_QUEUE_URL"], Entries=entries)
@@ -361,7 +382,7 @@ def normalize_markdown(text):
     return "".join(lines[start + 1:end - 1])
 
 
-def validate_markdown(text):
+def validate_markdown(text, *, require_heading=True):
     if not text.strip():
         raise ValueError("Model returned empty Markdown")
     fence = None
@@ -386,19 +407,24 @@ def validate_markdown(text):
     if fence is not None:
         raise ValueError("Model returned an unclosed code fence")
     first = text.strip().splitlines()[0]
-    if not first.startswith("### ") and first != NO_CONTENT:
+    if require_heading and not first.startswith("### ") and first != NO_CONTENT:
         raise ValueError(f"Model output does not start with a topic heading: {first[:80]!r}")
 
 
 def model_input(text):
+    instruction = (
+        f"{text}\n\nReview this fragment and use the required response markers."
+        if review_stage else
+        f"<document>\n{text}\n</document>\n\nWrite the reference notes for this document."
+    )
     return {
         "system": [{"text": SYSTEM_PROMPT}],
-        "messages": [{"role": "user", "content": [{"text": (
-            f"<document>\n{text}\n</document>\n\n"
-            "Write the reference notes for this document."
-        )}]}],
+        "messages": [{"role": "user", "content": [{"text": instruction}]}],
         "inferenceConfig": {"maxTokens": int(os.environ["MAX_OUTPUT_TOKENS"])},
-        "additionalModelRequestFields": {"reasoningConfig": {"type": "disabled"}},
+        "additionalModelRequestFields": {"reasoningConfig": (
+            {"type": "enabled", "maxReasoningEffort": "medium"}
+            if review_stage else {"type": "disabled"}
+        )},
     }
 
 
@@ -430,23 +456,58 @@ def read_chunk(chunk):
     provenance, content = split_provenance(text)
     if not content.strip():
         raise ValueError(f"Staged chunk is empty: {chunk['key']}")
+    if review_stage:
+        text = review_stage.input_text(s3, chunk, text, MAX_CHUNK_BYTES)
+        provenance = ""
     return raw, text, provenance
 
 
+def save_review_result(chunk, raw, result, response):
+    output = review_stage.normalize_headings(result["markdown"]).strip()
+    if output:
+        validate_markdown(output, require_heading=False)
+    elif split_provenance(raw.decode("utf-8"))[1].strip() != NO_CONTENT:
+        raise ValueError(f"Review returned empty Markdown: {chunk['key']}")
+    report_key = "reports/" + hashlib.sha256(
+        f"{chunk['key']}\n{chunk['version_id']}\n{PROMPT_SHA256}".encode()
+    ).hexdigest() + ".json"
+    report = s3.put_object(
+        Bucket=os.environ["ANALYZED_BUCKET"], Key=report_key,
+        Body=json.dumps({"issues": result["issues"]}).encode("utf-8"),
+        ContentType="application/json",
+    )
+    if not report.get("VersionId"):
+        raise RuntimeError(f"Review report has no version ID: {chunk['key']}")
+    if result["issues"]:
+        logger.warning("ReviewIssues key=%s report=%s", chunk["key"], report_key)
+    save_output(chunk, raw, "", output, response, report_key, report["VersionId"])
+
+
 def save_response(chunk, raw, provenance, response):
-    output = parse_response(response)
+    if review_stage:
+        return save_review_result(chunk, raw, review_stage.parse_response(response), response)
+    save_output(chunk, raw, provenance, parse_response(response), response)
+
+
+def save_output(chunk, raw, provenance, output, response, report_key=None, report_version=None):
     data = (f"{provenance}\n\n{output}\n" if provenance else f"{output}\n").encode("utf-8")
     ratio = len(data) / len(raw)
     if ratio < HIGH_COMPRESSION_RATIO and output != NO_CONTENT:
         logger.warning("HighCompression key=%s ratio=%.2f", chunk["key"], ratio)
+    metadata = {
+        "source-sha256": chunk["sha256"], "source-version": chunk["version_id"],
+        "prompt-sha256": PROMPT_SHA256, "model-id": os.environ["MODEL_ID"],
+        "sha256": hashlib.sha256(data).hexdigest(),
+    }
+    if review_stage:
+        metadata.update({
+            "original-sha256": chunk["original_sha256"],
+            "report-key": report_key, "report-version": report_version,
+        })
     s3.put_object(
         Bucket=os.environ["ANALYZED_BUCKET"], Key=chunk["key"], Body=data,
         ContentType="text/markdown; charset=utf-8",
-        Metadata={
-            "source-sha256": chunk["sha256"], "source-version": chunk["version_id"],
-            "prompt-sha256": PROMPT_SHA256, "model-id": os.environ["MODEL_ID"],
-            "sha256": hashlib.sha256(data).hexdigest(),
-        },
+        Metadata=metadata,
     )
     logger.info("Analyzed %s ratio=%.2f usage=%s", chunk["key"], ratio, response.get("usage", {}))
 
@@ -487,11 +548,107 @@ def complete(message, *, notify=True):
     return ready
 
 
+def split_review_key(chunk, draft):
+    fingerprint = hashlib.sha256(
+        (chunk["key"] + "\n" + chunk["version_id"] + "\n" + chunk["source_version_id"]
+         + "\n" + chunk["original_sha256"]
+         + "\n" + chunk["chapter_title"] + "\n" + PROMPT_SHA256
+         + "\n" + os.environ["MODEL_ID"] + "\n" + os.environ["MAX_OUTPUT_TOKENS"]
+         + "\n" + draft).encode("utf-8")
+    ).hexdigest()
+    return f"split-review/{fingerprint}.json"
+
+
+def split_review(chunk, draft, *, force_split=False):
+    key = split_review_key(chunk, draft)
+    bucket = os.environ["BATCH_BUCKET"]
+    try:
+        body = s3.get_object(Bucket=bucket, Key=key)["Body"]
+    except ClientError as error:
+        if not missing(error):
+            raise
+    else:
+        try:
+            cached = json.loads(body.read())
+        finally:
+            body.close()
+        if not cached.get("split"):
+            return cached
+        force_split = True
+    if force_split:
+        s3.put_object(
+            Bucket=bucket, Key=key, Body=b'{"split":true}', ContentType="application/json",
+        )
+        left, right = review_stage.split_draft(draft)
+        first, second = split_review(chunk, left), split_review(chunk, right)
+        result = {
+            "markdown": first["markdown"].rstrip() + "\n\n" + second["markdown"].lstrip(),
+            "issues": first["issues"] + second["issues"],
+        }
+        s3.put_object(
+            Bucket=bucket, Key=key, Body=json.dumps(result).encode("utf-8"),
+            ContentType="application/json",
+        )
+        return result
+    text = review_stage.input_text(s3, chunk, draft, MAX_CHUNK_BYTES)
+    text += (
+        "\nThis is one part of a larger draft. Review only this draft part; "
+        "the full source is provided for context. Do not duplicate details "
+        "belonging to other draft parts."
+    )
+    try:
+        response = bedrock.converse(
+            modelId=os.environ["MODEL_ID"], serviceTier={"type": "flex"},
+            **model_input(text),
+        )
+    except ClientError as error:
+        if error.response["Error"]["Code"] in RETRYABLE_ERRORS:
+            raise RetryLater(str(error)) from error
+        raise
+    if response.get("stopReason") == "max_tokens":
+        return split_review(chunk, draft, force_split=True)
+    else:
+        result = review_stage.parse_response(response)
+        if result["markdown"].strip():
+            validate_markdown(review_stage.normalize_headings(result["markdown"]), require_heading=False)
+        else:
+            raise ValueError(f"Split review returned empty Markdown: {chunk['key']}")
+    s3.put_object(
+        Bucket=bucket, Key=key, Body=json.dumps(result).encode("utf-8"),
+        ContentType="application/json",
+    )
+    return result
+
+
 def analyze(message):
     chunk = message["chunk"]
     with coordination.locked(hashlib.sha256(chunk["key"].encode()).hexdigest()):
         if analysis(chunk) is None:
             raw, text, provenance = read_chunk(chunk)
+            split_requested = message.get("split_review", False)
+            if review_stage and not split_requested:
+                try:
+                    s3.head_object(
+                        Bucket=os.environ["BATCH_BUCKET"],
+                        Key=split_review_key(chunk, raw.decode("utf-8")),
+                    )
+                except ClientError as error:
+                    if not missing(error):
+                        raise
+                else:
+                    split_requested = True
+            if split_requested and review_stage:
+                result = split_review(chunk, raw.decode("utf-8"), force_split=True)
+                result["issues"].append({
+                    "description": (
+                        "This review was split after exceeding the output limit; "
+                        "check fragment boundaries and completeness against the source."
+                    ),
+                    "quote": "",
+                })
+                save_review_result(chunk, raw, result, {})
+                complete(message)
+                return
             try:
                 response = bedrock.converse(
                     modelId=os.environ["MODEL_ID"], serviceTier={"type": "flex"},
@@ -501,7 +658,18 @@ def analyze(message):
                 if error.response["Error"]["Code"] in RETRYABLE_ERRORS:
                     raise RetryLater(str(error)) from error
                 raise
-            save_response(chunk, raw, provenance, response)
+            if review_stage and response.get("stopReason") == "max_tokens":
+                result = split_review(chunk, raw.decode("utf-8"), force_split=True)
+                result["issues"].append({
+                    "description": (
+                        "This review was split after exceeding the output limit; "
+                        "check fragment boundaries and completeness against the source."
+                    ),
+                    "quote": "",
+                })
+                save_review_result(chunk, raw, result, response)
+            else:
+                save_response(chunk, raw, provenance, response)
     complete(message)
 
 
@@ -563,6 +731,7 @@ def analyze_batch(message):
     expected = {str(index): chunk for index, chunk in enumerate(chunks)}
     seen = set()
     failed = []
+    split = []
     for page in s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=output_prefix):
         for obj in page.get("Contents", []):
             if not obj["Key"].endswith(".jsonl.out"):
@@ -583,6 +752,10 @@ def analyze_batch(message):
                         failed.append(chunk)
                     elif analysis(chunk) is None:
                         try:
+                            if (review_stage
+                                    and record["modelOutput"].get("stopReason") == "max_tokens"):
+                                split.append(chunk)
+                                continue
                             raw, _, provenance = read_chunk(chunk)
                             save_response(chunk, raw, provenance, record["modelOutput"])
                         except (ValueError, KeyError, TypeError) as error:
@@ -598,8 +771,19 @@ def analyze_batch(message):
             Bucket=bucket, Key=f"recovery/{message['run']}/{job_id}.json",
             Body=json.dumps(failed).encode(), ContentType="application/json",
         )
+    for chunk in split:
+        sqs.send_message(
+            QueueUrl=os.environ["ANALYZE_QUEUE_URL"],
+            MessageBody=json.dumps({
+                "run": message["run"], "manifest_key": message["manifest_key"],
+                "manifest_version": message["manifest_version"], "chunk": chunk,
+                "split_review": True,
+            }),
+        )
     ready = False
     for chunk in chunks:
+        if chunk in split:
+            continue
         ready = complete({
             "run": message["run"], "manifest_key": message["manifest_key"],
             "manifest_version": message["manifest_version"], "chunk": chunk,
@@ -718,17 +902,23 @@ def verify(manifest_key, manifest_version=None):
             }
         if any(not result["version_id"] for result in results):
             raise RuntimeError(f"Analyzed objects have no version ID for {manifest_key}")
+        verified_manifest = {
+            "source_key": manifest["source_key"],
+            "source_version": manifest.get("source_version"),
+            "generation": manifest.get("generation"),
+            "revision": manifest.get("revision"),
+            "staging_manifest_version": (
+                manifest["staging_manifest_version"] if review_stage else version
+            ),
+            "model_id": os.environ["MODEL_ID"], "prompt_sha256": PROMPT_SHA256,
+            "chunks": sorted(results, key=lambda item: item["key"]),
+        }
+        if review_stage:
+            verified_manifest["analyzed_manifest_version"] = version
+            verified_manifest["chapter_title"] = manifest["chapter_title"]
         s3.put_object(
             Bucket=analyzed_bucket, Key=manifest_key,
-            Body=json.dumps({
-                "source_key": manifest["source_key"],
-                "source_version": manifest.get("source_version"),
-                "generation": manifest.get("generation"),
-                "revision": manifest.get("revision"),
-                "staging_manifest_version": version,
-                "model_id": os.environ["MODEL_ID"], "prompt_sha256": PROMPT_SHA256,
-                "chunks": sorted(results, key=lambda item: item["key"]),
-            }, sort_keys=True).encode("utf-8"),
+            Body=json.dumps(verified_manifest, sort_keys=True).encode("utf-8"),
             ContentType="application/json",
         )
         active = {chunk["key"] for chunk in chunks}

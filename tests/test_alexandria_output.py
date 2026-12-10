@@ -8,8 +8,9 @@ from unittest.mock import patch
 from urllib.parse import quote_plus
 
 import boto3
-from aws_cdk import App, Environment
+from aws_cdk import App, Environment, Stack
 from aws_cdk.assertions import Match, Template
+from aws_cdk import aws_sqs as sqs
 
 from test_alexandria_support import FakeCoordination, FakeS3
 from alexandria.alexandria_coordination import AlexandriaCoordinationStack
@@ -39,6 +40,9 @@ class OutputTest(unittest.TestCase):
         self.staging_version = self.s3.put_object(
             "staging", self.manifest_key, b"{}", "application/json",
         )["VersionId"]
+        self.analyzed_version = self.s3.put_object(
+            "analyzed", self.manifest_key, b"{}", "application/json",
+        )["VersionId"]
         self.chunks = []
         for part, number, text in (
             (2, 1, "### Second\n\nTwo.\n"),
@@ -48,13 +52,19 @@ class OutputTest(unittest.TestCase):
             key = f"{self.prefix}part-{part:06d}-chunk-{number:06d}-{'c' * 64}.md"
             body = (f"> Source: {self.source_key}\n> Part: original.pdf\n"
                     f"> Chunk {number} of 2\n\n{text}").encode()
-            version = self.s3.put_object("analyzed", key, body, "text/markdown")["VersionId"]
+            version = self.s3.put_object("reviewed", key, body, "text/markdown")["VersionId"]
+            report_key = f"reports/{part}-{number}.json"
+            report_version = self.s3.put_object(
+                "reviewed", report_key, b'{"issues":[]}', "application/json",
+            )["VersionId"]
             self.chunks.append({
                 "key": key, "version_id": version, "sha256": hashlib.sha256(body).hexdigest(),
+                "report_key": report_key, "report_version": report_version,
             })
         self.manifest = {
             "source_key": self.source_key, "revision": self.revision,
             "generation": self.generation, "staging_manifest_version": self.staging_version,
+            "analyzed_manifest_version": self.analyzed_version, "chapter_title": "AWS Example",
             "chunks": self.chunks,
         }
         self.version = self.publish_manifest()
@@ -64,14 +74,14 @@ class OutputTest(unittest.TestCase):
             self.addCleanup(change.stop)
         environment = patch.dict(os.environ, {
             "ANALYZED_BUCKET": "analyzed", "STAGING_BUCKET": "staging",
-            "OUTPUT_BUCKET": "output",
+            "REVIEWED_BUCKET": "reviewed", "OUTPUT_BUCKET": "output",
         })
         environment.start()
         self.addCleanup(environment.stop)
 
     def publish_manifest(self):
         return self.s3.put_object(
-            "analyzed", self.manifest_key, json.dumps(self.manifest).encode(), "application/json",
+            "reviewed", self.manifest_key, json.dumps(self.manifest).encode(), "application/json",
         )["VersionId"]
 
     def event(self, version):
@@ -83,12 +93,56 @@ class OutputTest(unittest.TestCase):
         result = output.lambda_handler(self.event(self.version), None)
         self.assertEqual(result, [{"status": "assembled", "key": "guides/a.pdf.md", "chunks": 3}])
         item = self.s3.objects[("output", "guides/a.pdf.md")]
-        self.assertEqual(item["body"], b"### First\n\nOne.\n\n### Second\n\nTwo.\n")
+        self.assertEqual(item["body"], b"## AWS Example\n\n### First\n\nOne.\n\n### Second\n\nTwo.\n")
         self.assertEqual(item["metadata"]["manifest-version"], self.version)
-        requests = [r for r in self.s3.requests if r["Key"] != self.manifest_key]
+        requests = [r for r in self.s3.requests if r["Key"].endswith(".md")]
         self.assertEqual([r["VersionId"] for r in requests],
                          [self.chunks[2]["version_id"], self.chunks[1]["version_id"],
                           self.chunks[0]["version_id"]])
+
+    def test_flagged_fragments_have_numbered_boundaries_and_use_report_version(self):
+        flagged = self.chunks[2]
+        report_version = self.s3.put_object(
+            "reviewed", flagged["report_key"],
+            b'{"issues":["Missing step.\\nCheck permission."]}', "application/json",
+        )["VersionId"]
+        flagged["report_version"] = report_version
+        self.s3.put_object("reviewed", flagged["report_key"], b'{"issues":[]}', "application/json")
+        self.version = self.publish_manifest()
+        output.lambda_handler(self.event(self.version), None)
+        chapter = self.s3.objects[("output", "guides/a.pdf.md")]["body"].decode()
+        self.assertIn(
+            "> **Review 1 starts:**\n> Missing step.\n> Check permission.\n\n"
+            "### First\n\nOne.\n\n> **Review 1 ends.**", chapter,
+        )
+        self.assertNotIn("Review 2", chapter)
+
+    def test_missing_issue_report_preserves_previous_output(self):
+        self.s3.put_object("output", "guides/a.pdf.md", b"existing", "text/markdown")
+        del self.manifest["chunks"][0]["report_version"]
+        self.version = self.publish_manifest()
+        with self.assertRaisesRegex(ValueError, "no issue report"):
+            output.lambda_handler(self.event(self.version), None)
+        self.assertEqual(self.s3.objects[("output", "guides/a.pdf.md")]["body"], b"existing")
+
+    def test_unique_quote_marks_only_its_paragraph(self):
+        text = "### Intro\n\nBefore.\n\nThe unique sentence is here.\n\nAfter.\n"
+        result, count = output.mark_reviews(text, [
+            {"description": "Check this.", "quote": "unique sentence"},
+        ], 0)
+        self.assertEqual(count, 1)
+        self.assertIn("Before.\n\n> **Review 1 starts:**", result)
+        self.assertIn("The unique sentence is here.\n\n> **Review 1 ends.**\n\nAfter.", result)
+
+    def test_ambiguous_or_code_quote_marks_whole_fragment(self):
+        for text, quote in (
+            ("repeat\n\nrepeat", "repeat"),
+            ("Before\n\n```\ncode\n```\n\nAfter", "code"),
+            ("First\n\nSecond", "missing"),
+        ):
+            marked, _ = output.mark_reviews(text, [{"description": "Check.", "quote": quote}], 0)
+            self.assertTrue(marked.startswith("> **Review 1 starts:**"))
+            self.assertTrue(marked.endswith("> **Review 1 ends.**"))
 
     def test_manual_assembly_uses_existing_verified_manifest(self):
         self.assertEqual(output.lambda_handler({"source_key": self.source_key}, None)["status"],
@@ -96,10 +150,17 @@ class OutputTest(unittest.TestCase):
 
     def test_assembly_reads_manifest_version_not_newer_chunk(self):
         chunk = self.chunks[2]
-        self.s3.put_object("analyzed", chunk["key"], b"newer", "text/markdown")
+        self.s3.put_object("reviewed", chunk["key"], b"newer", "text/markdown")
         output.lambda_handler(self.event(self.version), None)
         self.assertEqual(self.s3.objects[("output", "guides/a.pdf.md")]["body"],
-                         b"### First\n\nOne.\n\n### Second\n\nTwo.\n")
+                         b"## AWS Example\n\n### First\n\nOne.\n\n### Second\n\nTwo.\n")
+
+    def test_superseded_analysis_does_not_replace_output(self):
+        self.s3.put_object("output", "guides/a.pdf.md", b"existing", "text/markdown")
+        self.s3.put_object("analyzed", self.manifest_key, b"new", "application/json")
+        self.assertEqual(output.lambda_handler(self.event(self.version), None),
+                         [{"status": "superseded"}])
+        self.assertEqual(self.s3.objects[("output", "guides/a.pdf.md")]["body"], b"existing")
 
     def test_stale_manifest_events_do_not_replace_output(self):
         self.s3.put_object("output", "guides/a.pdf.md", b"existing", "text/markdown")
@@ -131,9 +192,12 @@ class OutputStackTest(unittest.TestCase):
         app = App()
         env = Environment(account="123456789012", region="us-east-2")
         coordination = AlexandriaCoordinationStack(app, "Coordination", env=env)
+        review_queue = sqs.Queue(Stack(app, "Review", env=env), "ReviewQueue")
         stack = AlexandriaOutputStack(
-            app, "Output", analyzed_bucket_name="analyzed", staging_bucket_name="staging",
+            app, "Output", reviewed_bucket_name="reviewed",
+            analyzed_bucket_name="analyzed", staging_bucket_name="staging",
             coordination_table=coordination.table, coordination_layer=coordination.layer,
+            review_queue=review_queue,
             env=env,
         )
         template = Template.from_stack(stack)
