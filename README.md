@@ -299,9 +299,11 @@ conciseness rather than restoring routine navigation, document history,
 console clicks or repetitive examples.
 When the model reports issues, a second Nova 2 Lite check compares them with the
 final Markdown using medium thinking. It clears an issue only when it judges
-every part resolved and provides a verbatim excerpt from the final text;
-uncertain issues remain flagged. Cleared issues and their evidence are retained
-in the versioned report as `resolved_issues`. The check can still make mistakes.
+every part resolved and provides a verbatim excerpt from the final text. If
+evidence is not verbatim, the check is retried once; issues still lacking valid
+evidence remain flagged for human review. An incomplete issue check is also
+retried once; repeated invalid responses fail explicitly. Cleared issues and their evidence are
+retained in the versioned report as `resolved_issues`. The check can still make mistakes.
 It uses Flex, including for flagged batch results, and incurs additional
 inference charges. Batch results requiring a check are queued for Flex and
 verification waits until the check finishes. Both prompts contribute to the

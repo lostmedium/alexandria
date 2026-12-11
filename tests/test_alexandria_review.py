@@ -312,6 +312,95 @@ class ReviewTest(unittest.TestCase):
         self.assertEqual(report["issues"], [])
         self.assertEqual(report["resolved_issues"][0]["evidence"], "Rotate annually.")
 
+    def test_nonverbatim_issue_evidence_is_retried_before_retaining_the_issue(self):
+        issues = [{"description": "Missing rotation guidance.", "quote": ""}]
+        response = lambda evidence: {
+            "stopReason": "end_turn",
+            "output": {"message": {"content": [{"text": json.dumps([
+                {"id": 1, "verdict": "resolved", "evidence": evidence},
+            ])}]}},
+        }
+        with patch.object(transfer, "review_stage", review), \
+                patch.object(self.bedrock, "converse", side_effect=[
+                    response("Rotate yearly."), response("Rotate annually."),
+                ]) as converse:
+            kept, resolved = transfer.check_review_issues("### Topic\n\nRotate annually.", issues)
+        self.assertEqual(converse.call_count, 2)
+        self.assertEqual(kept, [])
+        self.assertEqual(resolved, [{"issue": issues[0], "evidence": "Rotate annually."}])
+
+    def test_nonverbatim_issue_evidence_remains_flagged_after_retry(self):
+        issues = [{"description": "Missing rotation guidance.", "quote": ""}]
+        response = {"stopReason": "end_turn", "output": {"message": {"content": [{
+            "text": '[{"id": 1, "verdict": "resolved", "evidence": "Rotate yearly."}]',
+        }]}}}
+        with patch.object(transfer, "review_stage", review), \
+                patch.object(self.bedrock, "converse", return_value=response) as converse, \
+                self.assertLogs(review.__name__, "WARNING"):
+            kept, resolved = transfer.check_review_issues("### Topic\n\nRotate annually.", issues)
+        self.assertEqual(converse.call_count, 2)
+        self.assertEqual(len(kept), 1)
+        self.assertIn("human review is still required", kept[0]["description"])
+        self.assertEqual(resolved, [])
+
+    def test_issue_check_retries_only_nonverbatim_evidence(self):
+        issues = [
+            {"description": "Uncertain limit.", "quote": ""},
+            {"description": "Missing rotation guidance.", "quote": ""},
+            {"description": "Missing audit guidance.", "quote": ""},
+        ]
+        def response(decisions):
+            return {"stopReason": "end_turn", "output": {"message": {"content": [{
+                "text": json.dumps(decisions),
+            }]}}}
+        first = response([
+            {"id": 1, "verdict": "uncertain", "evidence": ""},
+            {"id": 2, "verdict": "resolved", "evidence": "Rotate yearly."},
+            {"id": 3, "verdict": "resolved", "evidence": "Audit monthly."},
+        ])
+        retry = response([
+            {"id": 1, "verdict": "resolved", "evidence": "Rotate annually."},
+        ])
+        with patch.object(transfer, "review_stage", review), \
+                patch.object(self.bedrock, "converse", side_effect=[first, retry]) as converse:
+            kept, resolved = transfer.check_review_issues(
+                "### Topic\n\nRotate annually. Audit monthly.", issues,
+            )
+        retry_input = json.loads(converse.call_args.kwargs["messages"][0]["content"][0]["text"])
+        self.assertEqual(retry_input["issues"], [issues[1]])
+        self.assertEqual(kept, [issues[0]])
+        self.assertEqual(resolved, [
+            {"issue": issues[2], "evidence": "Audit monthly."},
+            {"issue": issues[1], "evidence": "Rotate annually."},
+        ])
+
+    def test_invalid_retry_of_issue_check_does_not_publish(self):
+        issues = [{"description": "Missing rotation guidance.", "quote": ""}]
+        first = {"stopReason": "end_turn", "output": {"message": {"content": [{
+            "text": '[{"id": 1, "verdict": "resolved", "evidence": "Rotate yearly."}]',
+        }]}}}
+        invalid = {"stopReason": "end_turn", "output": {"message": {"content": [{
+            "text": "[]",
+        }]}}}
+        with patch.object(transfer, "review_stage", review), \
+                patch.object(self.bedrock, "converse", side_effect=[first, invalid, invalid]):
+            with self.assertRaisesRegex(transfer.InvalidModelResponse, "cover every issue"):
+                transfer.check_review_issues("### Topic\n\nRotate annually.", issues)
+
+    def test_incomplete_issue_check_is_retried_without_clearing_issues(self):
+        issues = [{"description": "Check the limit.", "quote": ""}]
+        def response(text):
+            return {"stopReason": "end_turn", "output": {"message": {"content": [{"text": text}]}}}
+        with patch.object(transfer, "review_stage", review), \
+                patch.object(self.bedrock, "converse", side_effect=[
+                    response("[]"),
+                    response('[{"id": 1, "verdict": "uncertain", "evidence": ""}]'),
+                ]) as converse:
+            kept, resolved = transfer.check_review_issues("### Topic\n\nLimit: 10.", issues)
+        self.assertEqual(converse.call_count, 2)
+        self.assertEqual(kept, issues)
+        self.assertEqual(resolved, [])
+
     def test_invalid_issue_check_does_not_publish(self):
         self.enable_review()
         transfer.transfer(self.manifest_key)
@@ -320,7 +409,7 @@ class ReviewTest(unittest.TestCase):
         check = {"stopReason": "end_turn", "output": {"message": {"content": [{
             "text": "[]",
         }]}}}
-        with patch.object(self.bedrock, "converse", side_effect=[first, check]):
+        with patch.object(self.bedrock, "converse", side_effect=[first, check, check]):
             with self.assertRaisesRegex(transfer.InvalidModelResponse, "cover every issue"):
                 transfer.analyze(message)
         self.assertNotIn(("reviewed", message["chunk"]["key"]), self.s3.objects)
@@ -403,6 +492,18 @@ class ReviewTest(unittest.TestCase):
         block["text"] = ("<<<MARKDOWN>>>\n### Topic\n<<<ISSUES>>>\nNONE\n"
                          "<<<END ISSUES>>>\n<<<END>>>")
         self.assertEqual(review.parse_response(response)["issues"], [])
+
+    def test_empty_issue_section_with_partial_markers_has_no_false_warning(self):
+        response = self.response()
+        block = response["output"]["message"]["content"][0]
+        for suffix in ("<<<", "<<<END ISSUE>>", "<<<\n>>>"):
+            with self.subTest(suffix=suffix):
+                block["text"] = f"<<<MARKDOWN>>>\n### Topic\n<<<ISSUES>>>\nNONE\n{suffix}"
+                self.assertEqual(review.parse_response(response)["issues"], [])
+        block["text"] = "<<<MARKDOWN>>>\n### Topic\n<<<ISSUES>>>\nNONE\n<<<\nMissing condition."
+        with self.assertLogs(review.__name__, "WARNING"):
+            issues = review.parse_response(response)["issues"]
+        self.assertIn("Missing condition.", issues[0]["description"])
 
     def test_review_accepts_whitespace_on_marker_lines(self):
         response = self.response()

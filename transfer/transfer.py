@@ -427,23 +427,51 @@ def read_chunk(chunk):
 def check_review_issues(markdown, issues):
     if not issues:
         return [], []
-    request = model_input("")
-    request["system"] = [{"text": review_stage.ISSUE_CHECK_PROMPT}]
-    request["messages"][0]["content"][0]["text"] = json.dumps({
-        "final_markdown": markdown, "issues": issues,
-    }, ensure_ascii=False)
-    try:
-        response = bedrock.converse(
-            modelId=os.environ["MODEL_ID"], serviceTier={"type": "flex"}, **request,
-        )
-    except ClientError as error:
-        if error.response["Error"]["Code"] in RETRYABLE_ERRORS:
-            raise RetryLater(str(error)) from error
-        raise
-    try:
-        return review_stage.parse_issue_check(response, markdown, issues)
-    except review_stage.InvalidReviewResponse as error:
-        raise InvalidModelResponse(str(error)) from error
+    def check(pending):
+        request = model_input("")
+        request["system"] = [{"text": review_stage.ISSUE_CHECK_PROMPT}]
+        request["messages"][0]["content"][0]["text"] = json.dumps({
+            "final_markdown": markdown, "issues": pending,
+        }, ensure_ascii=False)
+        for attempt in range(2):
+            try:
+                response = bedrock.converse(
+                    modelId=os.environ["MODEL_ID"], serviceTier={"type": "flex"}, **request,
+                )
+            except ClientError as error:
+                if error.response["Error"]["Code"] in RETRYABLE_ERRORS:
+                    raise RetryLater(str(error)) from error
+                raise
+            nonverbatim = []
+            try:
+                kept, resolved = review_stage.parse_issue_check(
+                    response, markdown, pending, nonverbatim=nonverbatim,
+                )
+            except review_stage.IncompleteIssueCheck as error:
+                if attempt == 0:
+                    logger.warning("Retrying incomplete issue check: %s", error)
+                    continue
+                raise InvalidModelResponse(str(error)) from error
+            except review_stage.InvalidReviewResponse as error:
+                raise InvalidModelResponse(str(error)) from error
+            return kept, resolved, nonverbatim
+        raise InvalidModelResponse("Issue check did not produce a result")
+
+    kept, resolved, nonverbatim = check(issues)
+    if nonverbatim:
+        logger.warning("Retrying issue check for %d non-verbatim evidence items", len(nonverbatim))
+        retry_issues = [dict(issues[index]) for index, _ in nonverbatim]
+        _, retry_resolved, retry_invalid = check(retry_issues)
+        resolved_ids = {id(result["issue"]) for result in retry_resolved}
+        invalid_indexes = {index for index, _ in retry_invalid}
+        for retry_index, (original_index, marked) in enumerate(nonverbatim):
+            position = next(i for i, issue in enumerate(kept) if issue is marked)
+            if id(retry_issues[retry_index]) in resolved_ids:
+                del kept[position]
+            elif retry_index not in invalid_indexes:
+                kept[position] = issues[original_index]
+        resolved.extend(retry_resolved)
+    return kept, resolved
 
 
 def validate_review_result(chunk, raw, result):

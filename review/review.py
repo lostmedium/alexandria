@@ -31,6 +31,8 @@ Report only material problems that remain unresolved in the corrected Markdown
 and require a human decision. Correct a source-supported omission or error
 yourself rather than reporting it. Before reporting an issue, check the final
 Markdown: do not report an omission or defect that your edits already fixed.
+If an issue claims that a specific quoted passage is present, check that the
+passage is actually in the final Markdown before reporting it.
 Describe the remaining problem, not the history of the draft. Do not report
 optional omitted detail, stylistic preferences, or a chunk boundary merely
 because surrounding text is absent. If the source does not support a safe
@@ -68,7 +70,9 @@ Return only a JSON array with exactly one object per issue. Each object must
 have its 1-based integer "id", "verdict" (resolved, unresolved, or uncertain),
 and "evidence". For resolved issues, evidence must be a short exact verbatim
 quote from the final Markdown demonstrating the correction. For other verdicts,
-use an empty string as evidence."""
+use an empty string as evidence. Copy evidence exactly as it appears, including
+Markdown formatting and punctuation; do not paraphrase or combine excerpts.
+If you cannot provide an exact quote, choose uncertain."""
 
 
 def load_json(s3, bucket, key, version):
@@ -202,7 +206,11 @@ class InvalidReviewResponse(ValueError):
     pass
 
 
-def parse_issue_check(response, markdown, issues):
+class IncompleteIssueCheck(InvalidReviewResponse):
+    pass
+
+
+def parse_issue_check(response, markdown, issues, *, nonverbatim=None):
     if response.get("stopReason") != "end_turn":
         raise InvalidReviewResponse("Issue check did not complete")
     text = "".join(
@@ -217,8 +225,10 @@ def parse_issue_check(response, markdown, issues):
         decisions = json.loads(text)
     except json.JSONDecodeError as error:
         raise InvalidReviewResponse("Invalid issue check JSON") from error
-    if not isinstance(decisions, list) or len(decisions) != len(issues):
-        raise InvalidReviewResponse("Issue check did not cover every issue")
+    if not isinstance(decisions, list):
+        raise InvalidReviewResponse("Issue check did not return a decision list")
+    if len(decisions) != len(issues):
+        raise IncompleteIssueCheck("Issue check did not cover every issue")
     seen = set()
     resolved = []
     resolved_ids = set()
@@ -238,7 +248,7 @@ def parse_issue_check(response, markdown, issues):
         if verdict == "resolved":
             if not evidence.strip() or evidence not in markdown:
                 logging.getLogger(__name__).warning(
-                    "Issue check supplied non-verbatim evidence for issue %d; retaining it", number
+                    "Issue check supplied non-verbatim evidence for issue %d", number
                 )
                 issue = dict(issues[number - 1])
                 issue["description"] += (
@@ -246,6 +256,8 @@ def parse_issue_check(response, markdown, issues):
                     "human review is still required."
                 )
                 uncertain[number] = issue
+                if nonverbatim is not None:
+                    nonverbatim.append((number - 1, issue))
                 continue
             resolved.append({"issue": issues[number - 1], "evidence": evidence})
             resolved_ids.add(number)
@@ -276,7 +288,7 @@ def parse_response(response):
     issues = re.sub(r"(?:\r?\n)(?:<<<END>>>|>>>)[ \t]*$", "", match[2]).strip()
     if not issues:
         raise InvalidReviewResponse("Review response has no issues section")
-    if re.fullmatch(r"NONE(?:\s*<<<END ISSUES?>>>)?", issues):
+    if re.fullmatch(r"NONE(?:\s*(?:<<<(?:\s*END ISSUES?>{2,3})?|>>>))*", issues):
         return {"markdown": markdown, "issues": []}
     pattern = re.compile(
         r"<<<ISSUE>>>[ \t]*(.*?)<<<\s*QUOTE>{2,3}[ \t]*(.*?)<<<\s*END ISSUE>>>",
