@@ -16,6 +16,21 @@ import test_alexandria_transfer as transfer_tests
 
 transfer = transfer_tests.transfer
 
+CONTENTS_SOURCE = """> Source: example.pdf
+> Document: **Example Service**
+> Chunk 3 of 11
+
+# **Example Service** (continued)
+
+### **Table of Contents**
+
+**Introduction ..................................................** **1**
+Configuration ....................................................... 2
+**Security ......................................................... 3**
+iii
+<u>Example Service</u> <u>User Guide</u>
+"""
+
 
 class ReviewTest(unittest.TestCase):
     setUp = transfer_tests.TransferTest.setUp
@@ -33,7 +48,9 @@ class ReviewTest(unittest.TestCase):
         }
         for attribute, value in (
             ("review_stage", review), ("SYSTEM_PROMPT", review.SYSTEM_PROMPT),
-            ("PROMPT_SHA256", hashlib.sha256(review.SYSTEM_PROMPT.encode()).hexdigest()),
+            ("PROMPT_SHA256", hashlib.sha256(
+                (review.SYSTEM_PROMPT + "\n" + review.ISSUE_CHECK_PROMPT).encode()
+            ).hexdigest()),
         ):
             change = patch.object(transfer, attribute, value)
             change.start()
@@ -70,7 +87,70 @@ class ReviewTest(unittest.TestCase):
         )
         return draft
 
-    def test_review_and_assemble_only_after_all_chunks_complete(self):
+    def replace_source(self, index, text):
+        chunk = self.chunks[index]
+        body = text.encode()
+        chunk["version_id"] = self.s3.put_object(
+            "staging", chunk["key"], body, "text/markdown",
+        )["VersionId"]
+        chunk["sha256"] = hashlib.sha256(body).hexdigest()
+        self.publish_manifest()
+
+    def test_contents_only_detection_is_conservative(self):
+        self.assertTrue(transfer.contents_only(CONTENTS_SOURCE))
+        continuation = CONTENTS_SOURCE.replace("### **Table of Contents**\n", "")
+        self.assertTrue(transfer.contents_only(continuation))
+        self.assertFalse(transfer.contents_only(continuation.replace(" (continued)", "")))
+        self.assertFalse(transfer.contents_only(continuation + "\nThe key must be rotated.\n"))
+        self.assertFalse(transfer.contents_only(CONTENTS_SOURCE + "\nThe key must be rotated.\n"))
+        self.assertFalse(transfer.contents_only(CONTENTS_SOURCE.replace("Table of Contents", "Topics")))
+        self.assertFalse(transfer.contents_only("### Table of Contents\nOne .... 1\n"))
+
+    def test_flex_omits_contents_only_source_before_transfer_and_review(self):
+        self.replace_source(0, CONTENTS_SOURCE)
+        transfer.transfer(self.manifest_key)
+        message = self.sqs.messages["analyze"][0]
+        transfer.analyze(message)
+        self.assertEqual(self.bedrock.calls, [])
+        item = self.s3.objects[("analyzed", message["chunk"]["key"])]
+        self.assertIn(transfer.NO_CONTENT.encode(), item["body"])
+
+        self.enable_review()
+        transfer.transfer(self.manifest_key)
+        message = self.sqs.messages["analyze"][0]
+        transfer.analyze(message)
+        self.assertEqual(self.bedrock.calls, [])
+        item = self.s3.objects[("reviewed", message["chunk"]["key"])]
+        report = json.loads(self.s3.objects[("reviewed", item["metadata"]["report-key"])]["body"])
+        self.assertEqual(report["issues"], [])
+        self.assertEqual(item["body"].decode().strip(), transfer.NO_CONTENT)
+
+    def test_contents_only_empty_result_is_not_flagged(self):
+        self.replace_source(0, CONTENTS_SOURCE)
+        self.enable_review()
+        transfer.transfer(self.manifest_key)
+        message = self.sqs.messages["analyze"][0]
+        self.bedrock.response = self.response(markdown=transfer.NO_CONTENT)
+        transfer.analyze(message)
+        item = self.s3.objects[("reviewed", message["chunk"]["key"])]
+        report = json.loads(self.s3.objects[("reviewed", item["metadata"]["report-key"])]["body"])
+        self.assertEqual(report["issues"], [])
+
+    @patch.object(transfer, "check_review_issues", side_effect=lambda markdown, issues: (issues, []))
+    def test_mixed_contents_and_technical_source_is_reviewed(self, _check):
+        self.replace_source(0, CONTENTS_SOURCE + "\nThe key must be rotated.\n")
+        self.enable_review()
+        transfer.transfer(self.manifest_key)
+        message = self.sqs.messages["analyze"][0]
+        self.bedrock.response = self.response(issues=["Verify the rotation interval."])
+        transfer.analyze(message)
+        self.assertEqual(len(self.bedrock.calls), 1)
+        item = self.s3.objects[("reviewed", message["chunk"]["key"])]
+        report = json.loads(self.s3.objects[("reviewed", item["metadata"]["report-key"])]["body"])
+        self.assertEqual(report["issues"][0]["description"], "Verify the rotation interval.")
+
+    @patch.object(transfer, "check_review_issues", side_effect=lambda markdown, issues: (issues, []))
+    def test_review_and_assemble_only_after_all_chunks_complete(self, _check):
         self.enable_review()
         result = transfer.transfer(self.manifest_key)
         messages = self.sqs.messages["analyze"]
@@ -127,12 +207,102 @@ class ReviewTest(unittest.TestCase):
             transfer.analyze(message)
         self.assertNotIn(("reviewed", message["chunk"]["key"]), self.s3.objects)
 
+    def test_malformed_review_retries_quickly_and_obeys_failure_limit(self):
+        self.enable_review()
+        transfer.transfer(self.manifest_key)
+        message = self.sqs.messages["analyze"][0]
+        response = self.response()
+        response["output"]["message"]["content"][0]["text"] = "<<<MARKDOWN>>>\n### Unfinished"
+        self.bedrock.response = response
+        event = transfer_tests.TransferTest.sqs_event(message)
+        with patch.dict(os.environ, {"FAILURE_LIMIT": "3", "DEAD_LETTER_QUEUE_URL": "dead"}):
+            with self.assertLogs(transfer.logger, "WARNING"):
+                result = transfer.analyze_handler(event, None)
+            self.assertEqual(result["batchItemFailures"], [{"itemIdentifier": "0"}])
+            self.assertEqual(self.sqs.visibility[-1]["VisibilityTimeout"], 60)
+            self.bedrock.response = self.response(markdown="### Topic\n\n```json\n{")
+            with self.assertLogs(transfer.logger, "WARNING"):
+                result = transfer.analyze_handler(event, None)
+            self.assertEqual(result["batchItemFailures"], [{"itemIdentifier": "0"}])
+            event["Records"][0]["attributes"] = {"ApproximateReceiveCount": "3"}
+            with self.assertLogs(transfer.logger, "ERROR"):
+                result = transfer.analyze_handler(event, None)
+            self.assertEqual(result["batchItemFailures"], [])
+        self.assertEqual(len(self.sqs.messages["dead"]), 1)
+        self.assertNotIn(("reviewed", message["chunk"]["key"]), self.s3.objects)
+
+    def test_issue_check_clears_only_with_verbatim_evidence(self):
+        issues = [{"description": "Missing rotation guidance.", "quote": ""},
+                  {"description": "The limit may be incorrect.", "quote": "Limit: 10."}]
+        text = "### Topic\n\nRotate annually. Limit: 10."
+        response = {
+            "stopReason": "end_turn",
+            "output": {"message": {"content": [{"text": json.dumps([
+                {"id": 1, "verdict": "resolved", "evidence": "Rotate annually."},
+                {"id": 2, "verdict": "uncertain", "evidence": ""},
+            ])}]}},
+        }
+        kept, resolved = review.parse_issue_check(response, text, issues)
+        self.assertEqual(kept, [issues[1]])
+        self.assertEqual(resolved, [{"issue": issues[0], "evidence": "Rotate annually."}])
+        block = response["output"]["message"]["content"][0]
+        block["text"] = block["text"].replace("Rotate annually.", "Rotate monthly.")
+        with self.assertLogs(review.__name__, "WARNING"):
+            kept, resolved = review.parse_issue_check(response, text, issues)
+        self.assertEqual(len(kept), 2)
+        self.assertIn("human review is still required", kept[0]["description"])
+        self.assertEqual(resolved, [])
+        block["text"] = json.dumps([
+            {"id": 1, "verdict": "resolved", "evidence": "Rotate annually."},
+            {"id": 1, "verdict": "uncertain", "evidence": ""},
+        ])
+        with self.assertRaisesRegex(ValueError, "decision"):
+            review.parse_issue_check(response, text, issues)
+
+    def test_flex_checks_issues_and_preserves_audit_evidence(self):
+        self.enable_review()
+        transfer.transfer(self.manifest_key)
+        message = self.sqs.messages["analyze"][0]
+        first = self.response(markdown="### Topic\n\nRotate annually.", issues=[
+            "<<<ISSUE>>>\nMissing rotation guidance.\n<<<QUOTE>>>\n"
+            "Rotate annually.\n<<<END ISSUE>>>",
+        ])
+        check = {"stopReason": "end_turn", "output": {"message": {"content": [{
+            "text": '[{"id": 1, "verdict": "resolved", "evidence": "Rotate annually."}]',
+        }]}}}
+        with patch.object(self.bedrock, "converse", side_effect=[first, check]) as converse:
+            transfer.analyze(message)
+        self.assertEqual(converse.call_count, 2)
+        self.assertEqual(converse.call_args.kwargs["serviceTier"], {"type": "flex"})
+        self.assertEqual(converse.call_args.kwargs["additionalModelRequestFields"]["reasoningConfig"],
+                         {"type": "enabled", "maxReasoningEffort": "medium"})
+        item = self.s3.objects[("reviewed", message["chunk"]["key"])]
+        report = json.loads(self.s3.objects[("reviewed", item["metadata"]["report-key"])]["body"])
+        self.assertEqual(report["issues"], [])
+        self.assertEqual(report["resolved_issues"][0]["evidence"], "Rotate annually.")
+
+    def test_invalid_issue_check_does_not_publish(self):
+        self.enable_review()
+        transfer.transfer(self.manifest_key)
+        message = self.sqs.messages["analyze"][0]
+        first = self.response(issues=["Check an unclear source."])
+        check = {"stopReason": "end_turn", "output": {"message": {"content": [{
+            "text": "[]",
+        }]}}}
+        with patch.object(self.bedrock, "converse", side_effect=[first, check]):
+            with self.assertRaisesRegex(transfer.InvalidModelResponse, "cover every issue"):
+                transfer.analyze(message)
+        self.assertNotIn(("reviewed", message["chunk"]["key"]), self.s3.objects)
+
     def test_review_preserves_backslashes_and_rejects_missing_markers(self):
         markdown = "### Path\n\nUse `C:\\new\\file`."
         self.assertEqual(review.parse_response(self.response(markdown))["markdown"], markdown)
         response = self.response()
         response["output"]["message"]["content"][0]["text"] = markdown
         with self.assertRaisesRegex(ValueError, "markers"):
+            review.parse_response(response)
+        response["stopReason"] = "malformed_model_output"
+        with self.assertRaises(review.InvalidReviewResponse):
             review.parse_response(response)
 
     def test_review_accepts_missing_or_partial_end_marker(self):
@@ -155,6 +325,53 @@ class ReviewTest(unittest.TestCase):
         self.assertEqual(review.parse_response(response)["issues"], [
             {"description": "Check the condition.", "quote": "A unique sentence."},
         ])
+
+    def test_copied_issue_template_is_not_published_as_a_human_issue(self):
+        response = self.response()
+        response["output"]["message"]["content"][0]["text"] = (
+            "<<<MARKDOWN>>>\n### Topic\n<<<ISSUES>>>\n<<<ISSUE>>>\n"
+            "Description of the issue\n<<<QUOTE>>>\nNONE\n<<<END ISSUE>>>\n<<<END>>>"
+        )
+        with self.assertRaisesRegex(ValueError, "copied the issue template"):
+            review.parse_response(response)
+
+    def test_issue_quote_can_follow_marker_on_same_line(self):
+        response = self.response()
+        response["output"]["message"]["content"][0]["text"] = (
+            "<<<MARKDOWN>>>\n### Topic\n\nAffected text.\n<<<ISSUES>>>\n"
+            "<<<ISSUE>>>\nMissing example.\n<<<QUOTE>>>Affected text.\n"
+            "<<<END ISSUE>>>\n<<<END>>>"
+        )
+        self.assertEqual(review.parse_response(response)["issues"], [
+            {"description": "Missing example.", "quote": "Affected text."},
+        ])
+
+    def test_split_issue_markers_and_extra_end_are_handled(self):
+        response = self.response()
+        response["output"]["message"]["content"][0]["text"] = (
+            "<<<MARKDOWN>>>\n### Topic\n\nAffected text.\n<<<END>>>\n\n<<<ISSUES>>>\n"
+            "<<<ISSUE>>>Missing example.<<<\nQUOTE>>>Affected text.<<<\nEND ISSUE>>>\n<<<END>>>"
+        )
+        self.assertEqual(review.parse_response(response), {
+            "markdown": "### Topic\n\nAffected text.",
+            "issues": [{"description": "Missing example.", "quote": "Affected text."}],
+        })
+
+    def test_partial_quote_marker_and_extra_end_issue_are_handled(self):
+        response = self.response()
+        block = response["output"]["message"]["content"][0]
+        block["text"] = ("<<<MARKDOWN>>>\n### Topic\n<<<ISSUES>>>\n"
+                         "<<<ISSUE>>>\nMissing detail.\n<<<QUOTE>>Text.\n"
+                         "<<<END ISSUE>>>\n<<<END>>>")
+        self.assertEqual(review.parse_response(response)["issues"], [
+            {"description": "Missing detail.", "quote": "Text."},
+        ])
+        block["text"] = ("<<<MARKDOWN>>>\n### Topic\n<<<ISSUES>>>\nNONE\n"
+                         "<<<END ISSUE>>>\n<<<END>>>")
+        self.assertEqual(review.parse_response(response)["issues"], [])
+        block["text"] = ("<<<MARKDOWN>>>\n### Topic\n<<<ISSUES>>>\nNONE\n"
+                         "<<<END ISSUES>>>\n<<<END>>>")
+        self.assertEqual(review.parse_response(response)["issues"], [])
 
     def test_truncated_review_splits_and_caches_subreviews(self):
         self.enable_review()
@@ -206,7 +423,7 @@ class ReviewTest(unittest.TestCase):
             key = f"{self.prefix}revision-r__generation-g__part-000001-chunk-{number:06d}-{digest}.md"
             version = self.s3.put_object("staging", key, body, "text/markdown")["VersionId"]
             self.chunks.append({"key": key, "version_id": version, "sha256": digest})
-        self.publish_manifest()
+        self.replace_source(2, CONTENTS_SOURCE)
         self.enable_review()
         self.replace_first_draft()
         result = transfer.transfer(self.manifest_key)
@@ -235,6 +452,10 @@ class ReviewTest(unittest.TestCase):
         )
         self.batch.status = "Completed"
         transfer.analyze_batch(message)
+        item = self.s3.objects[("reviewed", message["chunks"][2]["key"])]
+        report = json.loads(self.s3.objects[("reviewed", item["metadata"]["report-key"])]["body"])
+        self.assertEqual(item["body"].decode().strip(), transfer.NO_CONTENT)
+        self.assertEqual(report["issues"], [])
         self.assertEqual(transfer.verify(self.manifest_key)["missing"], 3)
         self.assertTrue(self.sqs.messages["analyze"][1]["split_review"])
         transfer.retry_failed(self.source_key, 1)
@@ -243,6 +464,42 @@ class ReviewTest(unittest.TestCase):
         transfer.analyze(self.sqs.messages["analyze"][1])
         transfer.analyze(self.sqs.messages["analyze"][2])
         self.assertEqual(transfer.verify(self.manifest_key)["chunks"], 101)
+
+    def test_batch_defers_flagged_result_to_flex_issue_check(self):
+        for number in range(4, 101):
+            body = f"Source {number}".encode()
+            digest = hashlib.sha256(body).hexdigest()
+            key = f"{self.prefix}revision-r__generation-g__part-000001-chunk-{number:06d}-{digest}.md"
+            version = self.s3.put_object("staging", key, body, "text/markdown")["VersionId"]
+            self.chunks.append({"key": key, "version_id": version, "sha256": digest})
+        self.publish_manifest()
+        self.enable_review()
+        result = transfer.transfer(self.manifest_key)
+        message = self.sqs.messages["batch-queue"][0]
+        with self.assertRaises(transfer.RetryLater):
+            transfer.analyze_batch(message)
+        job_id = hashlib.sha256(f"{message['run']}\n{message['offset']}".encode()).hexdigest()
+        records = [json.dumps({"recordId": str(i), "modelOutput": self.response(
+            markdown="### Topic\n\nRotate annually.",
+            issues=["<<<ISSUE>>>\nMissing rotation guidance.\n<<<QUOTE>>>\n"
+                    "Rotate annually.\n<<<END ISSUE>>>"] if i == 0 else None,
+        )}) for i in range(100)]
+        self.s3.put_object(
+            "batch", f"jobs/{job_id}/output/input.jsonl.out",
+            "\n".join(records).encode(), "application/jsonl",
+        )
+        self.batch.status = "Completed"
+        transfer.analyze_batch(message)
+        self.assertEqual(self.dynamodb.items[(result["run"], "RUN")]["done"]["N"], "99")
+        self.assertEqual(transfer.verify(self.manifest_key)["missing"], 1)
+        [pending] = self.sqs.messages["analyze"]
+        self.assertIn("review_result_sha256", pending)
+        self.bedrock.response = {"stopReason": "end_turn", "output": {"message": {"content": [{
+            "text": '[{"id": 1, "verdict": "resolved", "evidence": "Rotate annually."}]',
+        }]}}}
+        transfer.analyze(pending)
+        self.assertEqual(len(self.bedrock.calls), 1)
+        self.assertEqual(transfer.verify(self.manifest_key)["status"], "verified")
 
 
 class ReviewStackTest(unittest.TestCase):

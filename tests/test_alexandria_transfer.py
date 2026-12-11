@@ -282,7 +282,7 @@ class TransferTest(unittest.TestCase):
         ):
             self.bedrock.response = response
             with self.assertRaisesRegex(ValueError, error):
-                transfer.analyze_handler(self.sqs_event(message), None)
+                transfer.analyze(message)
         self.assertNotIn(("analyzed", message["chunk"]["key"]), self.s3.objects)
 
     def test_oversized_chunk_is_rejected(self):
@@ -375,6 +375,35 @@ class TransferTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "expires too soon"):
             transfer.analyze_batch(message)
         self.assertEqual(self.batch.calls, [])
+
+    def test_batch_omits_contents_only_source(self):
+        self.populate_chunks(100)
+        chunk = self.chunks[0]
+        source = ("> Source: example.pdf\n\n# Manual (continued)\n"
+                  "One ........ 1\nTwo ........ 2\nThree ........ 3\n").encode()
+        chunk["version_id"] = self.s3.put_object(
+            "staging", chunk["key"], source, "text/markdown",
+        )["VersionId"]
+        chunk["sha256"] = hashlib.sha256(source).hexdigest()
+        self.publish_manifest()
+        transfer.transfer_handler({"source_key": self.source_key}, None)
+        message = self.sqs.messages["batch-queue"][0]
+        with self.assertRaises(transfer.RetryLater):
+            transfer.analyze_batch(message)
+        job_id = hashlib.sha256(f"{message['run']}\n{message['offset']}".encode()).hexdigest()
+        response = {
+            "stopReason": "end_turn",
+            "output": {"message": {"content": [{"text": "### Topic\n\nInvented detail."}]}},
+        }
+        records = [json.dumps({"recordId": str(i), "modelOutput": response})
+                   for i in range(100)]
+        self.s3.put_object("batch", f"jobs/{job_id}/output/input.jsonl.out",
+                           "\n".join(records).encode(), "application/jsonl")
+        self.batch.status = "Completed"
+        transfer.analyze_batch(message)
+        output = self.s3.objects[("analyzed", chunk["key"])]["body"].decode()
+        self.assertIn(transfer.NO_CONTENT, output)
+        self.assertNotIn("Invented detail", output)
 
     def test_completed_manifest_can_be_verified_after_tracking_expires(self):
         result = transfer.transfer_handler({"source_key": self.source_key}, None)

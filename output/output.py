@@ -1,4 +1,5 @@
 import hashlib
+import html
 import json
 import logging
 import os
@@ -66,6 +67,10 @@ def content(raw):
     if index and index < len(lines) and not lines[index].strip():
         index += 1
     result = "".join(lines[index:])
+    cleaned = re.sub(r"\n<<<END>>>[ \t]*\r?\n?$", "\n", result)
+    if cleaned != result:
+        logger.warning("Removed misplaced review end marker from fragment")
+        result = cleaned
     return "" if not result.strip() or result.strip() == NO_CONTENT else result
 
 
@@ -127,21 +132,37 @@ def mark_reviews(text, issues, number):
                 or any("|" in line for line in text[start:end].splitlines())):
             spans = {}
             break
-        spans.setdefault((start, end), []).append(issue["description"])
-    if not spans:
-        spans = {(0, len(text)): [issue["description"] for issue in issues]}
+        spans.setdefault((start, end), []).append(issue)
+    localized = bool(spans)
+    if not localized:
+        spans = {(0, len(text)): issues}
     ordered = sorted(spans.items())
     if any(ordered[i][0][1] > ordered[i + 1][0][0] for i in range(len(ordered) - 1)):
-        ordered = [((0, len(text)), [issue["description"] for issue in issues])]
+        ordered = [((0, len(text)), issues)]
+        localized = False
     result = []
     cursor = 0
-    for (start, end), descriptions in ordered:
+    for (start, end), span_issues in ordered:
         number += 1
-        notes = "\n".join(f"> {line}" for item in descriptions for line in item.splitlines())
+        notes = "\n".join(
+            f"> {line}" for issue in span_issues for line in issue["description"].splitlines()
+        )
+        passage = text[start:end].rstrip("\n")
+        if localized and all(
+            not re.match(r"^(?:\s{4}| {0,3}(?:[#>*+-]|\d+[.)]\s|`{3,}|~{3,}))", line)
+            and "<" not in line and ">" not in line
+            for line in passage.splitlines() if line.strip()
+        ):
+            passage = f"<mark>{passage}</mark>"
         result.append(text[cursor:start])
-        result.append(f"> **Review {number} starts:**\n{notes}\n\n")
-        result.append(text[start:end].rstrip("\n"))
-        result.append(f"\n\n> **Review {number} ends.**")
+        result.append(f"> [!WARNING]\n> <mark>Review {number} starts</mark>\n{notes}\n")
+        for issue in span_issues:
+            if issue["quote"]:
+                quote = html.escape(" ".join(issue["quote"].split()))
+                result.append(f"> <mark>{quote}</mark>\n")
+        result.append("\n")
+        result.append(passage)
+        result.append(f"\n\n> [!WARNING]\n> <mark>Review {number} ends</mark>")
         cursor = end
     result.append(text[cursor:])
     return "".join(result), number

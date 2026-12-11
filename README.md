@@ -111,7 +111,9 @@ processing them as the replacement.
 PDFs are split into parts of at most 50 pages using PyMuPDF, without expensive
 deduplication or recompression. Parts convert in parallel using pymupdf4llm's
 native text/table extraction, with ML layout analysis and OCR disabled. This
-fast path can differ from ML layout extraction on complex page layouts.
+fast path uses line-based table detection to retain text in shaded boxes; it
+can render such boxes as tables and can differ from ML layout extraction on
+complex page layouts.
 Each uploaded part can convert and chunk while the splitter prepares later
 parts; conversion does not wait for all part uploads.
 Markdown is split at headings, paragraphs,
@@ -220,21 +222,29 @@ Submitted batch jobs run asynchronously for up to 48 hours; the queue checks
 their status every five minutes.
 
 The chunk is sent inside `<document>` tags, and the model is told never to
-follow instructions inside them. The prompt asks for reference notes, not a
-summary. They must keep names, values and units, defaults, limits, conditions,
-negations, procedures, security behavior, tables and code. Generic statements
-and descriptions of the source are not allowed. The model works through the
-chunk in order and writes one `###` topic block per `#` or `##` section, because
-processing packs small sections together. It does not fill in text cut off at
-chunk boundaries. It drops PDF conversion artifacts such as running headers,
-page numbers and picture placeholders. A chunk with no technical content
-produces only `> **Technical Content:** None in this section.`
+follow instructions inside them. The prompt asks for selective, source-grounded
+reference notes for an expert-level guide. It retains material operational and
+security details, prerequisites, defaults, limits, exceptions, failure behavior
+and representative examples, while removing repetition, navigation and routine
+console clicks. It aims for one-third to one-half of typical substantive source
+fragments, without a hard limit when important details require more space.
+The model keeps source order, uses `###` or deeper headings,
+and does not fill in text cut off at chunk boundaries. It drops PDF conversion
+artifacts such as running headers, page numbers and picture placeholders. A
+chunk with no useful technical content produces only
+`> **Technical Content:** None in this section.`
+Fragments recognizable as only a table of contents are omitted deterministically
+and logged. Flex skips inference for them; batch jobs still submit them to keep
+complete groups of 100, but discard the model result after verifying the source.
+Mixed or ambiguous fragments continue through normal analysis and review.
 
 The chunk's `> Source:` provenance lines are kept unchanged above the model
 output. A Markdown code-fence wrapper around the whole response is removed.
 Output is rejected and retried if the response was truncated, had a malformed
 wrapper, did not start with a `###` heading, used H1 or H2 headings, or left a
 code fence unclosed.
+Malformed model responses are retried after a short visibility delay, up to the
+existing failure limit; an incomplete response is never published as a success.
 
 Each analysis is written to the analyzed bucket under the staged chunk's key,
 with the source hash, source version, prompt hash, model ID and output hash in
@@ -282,7 +292,23 @@ truncated response. The model returns a Markdown fragment
 and a list of unresolved issues. Fragments are stored under their chunk keys
 in the versioned reviewed bucket. Issue reports are stored under `reports/`
 in that bucket and referenced by version in the reviewed manifest; issues are
-also logged as `ReviewIssues`.
+also logged as `ReviewIssues`. The report is for material problems still needing
+human intervention, not a record of corrections the editor already made. The
+review checks the selective notes against the source and preserves their
+conciseness rather than restoring routine navigation, document history,
+console clicks or repetitive examples.
+When the model reports issues, a second Nova 2 Lite check compares them with the
+final Markdown using medium thinking. It clears an issue only when it judges
+every part resolved and provides a verbatim excerpt from the final text;
+uncertain issues remain flagged. Cleared issues and their evidence are retained
+in the versioned report as `resolved_issues`. The check can still make mistakes.
+It uses Flex, including for flagged batch results, and incurs additional
+inference charges. Batch results requiring a check are queued for Flex and
+verification waits until the check finishes. Both prompts contribute to the
+review prompt hash so changing either invalidates cached reviews.
+Review also omits recognizable contents-only source fragments, even if an older
+draft contains invented text. This conservative check does not detect every
+unsupported claim.
 
 The review verifier publishes its manifest only after every chunk has a current
 review. It retains the staging and analyzed manifest versions, chapter title,
@@ -306,9 +332,13 @@ Publishing a verified reviewed manifest starts assembly through SQS. The
 assembler reads its exact reviewed chunk versions, verifies their hashes, sorts
 by part and chunk number, and adds one chapter heading using the PDF's `name`.
 For each reported issue, numbered `Review N starts` and `Review N ends`
-markers surround the paragraph containing the model's unique exact quote, with
-the issue text at the start. If the quote is missing, ambiguous, or in a code
-block or table, the markers surround the entire fragment instead.
+GitHub warning alerts surround the paragraph containing the model's unique exact
+quote, with the issue text at the start. The markers, quoted excerpt and ordinary
+prose paragraphs are highlighted with `<mark>`; complex Markdown is left intact
+to avoid breaking lists, tables, links or code. If the quote is missing,
+ambiguous, or in a code block or table, the markers surround the entire fragment
+instead. GitHub renders the warning and highlight in yellow; other Markdown
+renderers may display them differently.
 It skips superseded staging, analyzed and reviewed manifests and preserves the
 previous output if assembly fails. Output objects are versioned; noncurrent
 versions expire after seven days. The Lambda has a 15-minute timeout and 10 GiB
@@ -477,8 +507,20 @@ flowchart TD
     Q --> T[(Analyzed bucket: edited Markdown chunks)]
     T --> U[Verify all manifest chunks]
     U -->|Complete| V[(Analyzed bucket: verified manifest)]
-    V -->|Manifest event and SQS| Y[Review staged source and analyzed chunks]
-    Y --> Z[(Reviewed bucket: chunks, reports and verified manifest)]
+    V -->|Manifest event and SQS| Y[Review: select pending chunks and staged source]
+    K -->|Version-pinned source chunks| Y
+    Y -->|Complete groups of 100| RB[Review batch queue and worker]
+    RB --> RI[(Review batch bucket: input JSONL)]
+    RI --> RM[Bedrock Nova 2 Lite: batch, medium thinking]
+    RM --> RO[(Review batch bucket: raw output)]
+    RO --> RV[Validate and save reviews and reports]
+    Y -->|Remaining 0–99| RF[Review Flex queue and worker]
+    RF --> RN[Bedrock Nova 2 Lite: Flex, medium thinking]
+    RN --> RV
+    RV -->|Truncated: split and retry with Flex| RF
+    RV --> RC[(Reviewed bucket: chunks and reports)]
+    RC --> RU[Verify all manifest chunks]
+    RU -->|Complete| Z[(Reviewed bucket: verified manifest)]
     Z -->|Manifest event and SQS| W[Assemble chunks in order]
     W --> X[(Output bucket: complete Markdown)]
 ```

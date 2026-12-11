@@ -285,7 +285,9 @@ def convert_handler(event, context):
                 source = directory / "part.pdf"
                 metadata = download(bucket, key, source, version=obj.get("versionId"))
                 with pymupdf.open(source) as document:
-                    text = pymupdf4llm.to_markdown(document, show_progress=False)
+                    text = pymupdf4llm.to_markdown(
+                        document, show_progress=False, table_strategy="lines",
+                    )
                 if not text.strip():
                     raise ValueError(f"No Markdown extracted from {key}")
             with coordination.locked(source_id, wait_seconds=2):

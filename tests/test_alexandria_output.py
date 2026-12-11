@@ -112,8 +112,8 @@ class OutputTest(unittest.TestCase):
         output.lambda_handler(self.event(self.version), None)
         chapter = self.s3.objects[("output", "guides/a.pdf.md")]["body"].decode()
         self.assertIn(
-            "> **Review 1 starts:**\n> Missing step.\n> Check permission.\n\n"
-            "### First\n\nOne.\n\n> **Review 1 ends.**", chapter,
+            "> [!WARNING]\n> <mark>Review 1 starts</mark>\n> Missing step.\n> Check permission.\n\n"
+            "### First\n\nOne.\n\n> [!WARNING]\n> <mark>Review 1 ends</mark>", chapter,
         )
         self.assertNotIn("Review 2", chapter)
 
@@ -131,8 +131,14 @@ class OutputTest(unittest.TestCase):
             {"description": "Check this.", "quote": "unique sentence"},
         ], 0)
         self.assertEqual(count, 1)
-        self.assertIn("Before.\n\n> **Review 1 starts:**", result)
-        self.assertIn("The unique sentence is here.\n\n> **Review 1 ends.**\n\nAfter.", result)
+        self.assertIn("Before.\n\n> [!WARNING]\n> <mark>Review 1 starts</mark>", result)
+        self.assertIn("> <mark>unique sentence</mark>", result)
+        self.assertIn("<mark>The unique sentence is here.</mark>\n\n"
+                      "> [!WARNING]\n> <mark>Review 1 ends</mark>\n\nAfter.", result)
+
+    def test_older_review_with_trailing_end_marker_is_cleaned(self):
+        self.assertEqual(output.content(b"### Topic\n\nText.\n<<<END>>>\n"),
+                         "### Topic\n\nText.\n")
 
     def test_ambiguous_or_code_quote_marks_whole_fragment(self):
         for text, quote in (
@@ -141,8 +147,17 @@ class OutputTest(unittest.TestCase):
             ("First\n\nSecond", "missing"),
         ):
             marked, _ = output.mark_reviews(text, [{"description": "Check.", "quote": quote}], 0)
-            self.assertTrue(marked.startswith("> **Review 1 starts:**"))
-            self.assertTrue(marked.endswith("> **Review 1 ends.**"))
+            self.assertTrue(marked.startswith("> [!WARNING]\n> <mark>Review 1 starts</mark>"))
+            self.assertTrue(marked.endswith("> <mark>Review 1 ends</mark>"))
+            self.assertIn(text, marked)
+
+    def test_quote_in_list_preserves_markdown_and_escapes_warning_excerpt(self):
+        text = "Before\n\n- Use `a < b`.\n\nAfter"
+        result, _ = output.mark_reviews(text, [
+            {"description": "Check the comparison.", "quote": "`a < b`"},
+        ], 0)
+        self.assertIn("> <mark>`a &lt; b`</mark>", result)
+        self.assertIn("- Use `a < b`.", result)
 
     def test_manual_assembly_uses_existing_verified_manifest(self):
         self.assertEqual(output.lambda_handler({"source_key": self.source_key}, None)["status"],

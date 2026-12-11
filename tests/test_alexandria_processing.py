@@ -528,6 +528,25 @@ class ProcessingTest(unittest.TestCase):
         generation = self.coordination.state(source)["generation"]
         self.assertEqual(self.coordination.completed_parts(source, generation), 2)
 
+    def test_native_conversion_keeps_text_inside_shaded_boxes(self):
+        with pymupdf.open() as pdf:
+            page = pdf.new_page()
+            page.insert_text((72, 72), "Example policy:", fontsize=11)
+            page.draw_rect(pymupdf.Rect(72, 100, 576, 500), fill=(0.98, 0.98, 0.98), color=None)
+            for start, end in (
+                ((71.25, 103.75), (576.75, 103.75)),
+                ((572.25, 99.25), (572.25, 500)),
+                ((75.75, 99.25), (75.75, 500)),
+            ):
+                page.draw_line(start, end, color=(0.84, 0.84, 0.84), width=1.5)
+            page.insert_text((85, 130), '{ "Statement": "example" }', fontname="cour")
+            self.run_split(self.put_pdf("guide.pdf", pdf.tobytes()))
+        part = next(key for bucket, key in self.s3.objects if bucket == "parts")
+        with patch.dict(os.environ, {"DESTINATION_BUCKET": "markdown"}):
+            processing.convert_handler(self.object_event("parts", part), None)
+        text = self.s3.objects[("markdown", part[:-4] + ".md")]["body"].decode()
+        self.assertIn('{ "Statement": "example" }', text)
+
     def test_failed_parallel_upload_does_not_mark_part_complete(self):
         with pymupdf.open() as pdf:
             pdf.new_page()

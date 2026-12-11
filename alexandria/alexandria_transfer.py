@@ -184,6 +184,7 @@ class AlexandriaTransferStack(Stack):
         if review_mode:
             batch_bucket.grant_read(analyze, "split-review/*")
             batch_bucket.grant_put(analyze, "split-review/*")
+            batch_bucket.grant_read(analyze, "review-check/*")
             queues["Analyze"].grant_send_messages(batch)
         batch_bucket.grant_read(verify)
         queues["Analyze"].grant_send_messages(transfer)
