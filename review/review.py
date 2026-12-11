@@ -206,7 +206,8 @@ def parse_issue_check(response, markdown, issues):
     if response.get("stopReason") != "end_turn":
         raise InvalidReviewResponse("Issue check did not complete")
     text = "".join(
-        block["text"] for block in response["output"]["message"]["content"] if "text" in block
+        block["text"] for block in response["output"]["message"]["content"]
+        if block.get("text") is not None
     ).strip()
     wrapped = re.fullmatch(r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n```",
                            text, re.DOTALL | re.IGNORECASE)
@@ -259,9 +260,10 @@ def parse_response(response):
             raise InvalidReviewResponse("Model returned malformed output")
         raise ValueError(f"Model did not complete the review: {response.get('stopReason')}")
     text = "".join(
-        block["text"] for block in response["output"]["message"]["content"] if "text" in block
+        block["text"] for block in response["output"]["message"]["content"]
+        if block.get("text") is not None
     ).strip()
-    match = re.fullmatch(r"<<<MARKDOWN>>>\r?\n(.*?)\r?\n<<<ISSUES>>>\r?\n(.*)",
+    match = re.fullmatch(r"<<<MARKDOWN>>>[ \t]*\r?\n(.*?)\r?\n<<<ISSUES>>>[ \t]*\r?\n(.*)",
                          text, re.DOTALL)
     if not match or re.search(r"(?m)^<<<(?:MARKDOWN|ISSUES)>>>[ \t]*$", match[2]):
         logging.getLogger(__name__).warning(
@@ -270,7 +272,7 @@ def parse_response(response):
             text.count("<<<ISSUES>>>"),
         )
         raise InvalidReviewResponse("Invalid review response markers")
-    markdown = re.sub(r"\r?\n<<<END>>>[ \t]*\r?\n?$", "", match[1])
+    markdown = re.sub(r"\r?\n<<<END>>>[ \t]*(?:\r?\n[ \t]*)*$", "", match[1])
     issues = re.sub(r"(?:\r?\n)(?:<<<END>>>|>>>)[ \t]*$", "", match[2]).strip()
     if not issues:
         raise InvalidReviewResponse("Review response has no issues section")

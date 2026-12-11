@@ -287,8 +287,8 @@ reasoning tokens count toward this limit and incur charges. Truncated reviews
 are split at safe draft boundaries and retried with Flex; completed parts are
 cached so retries do not repeat them. Each split part receives the complete
 source for context, so the resulting fragment is flagged for a completeness
-and boundary check. An unsplittable fragment fails rather than publishing a
-truncated response. The model returns a Markdown fragment
+and boundary check. An unsplittable fragment retries the model and fails after
+the retry limit rather than publishing a truncated response. The model returns a Markdown fragment
 and a list of unresolved issues. Fragments are stored under their chunk keys
 in the versioned reviewed bucket. Issue reports are stored under `reports/`
 in that bucket and referenced by version in the reviewed manifest; issues are
@@ -312,7 +312,8 @@ unsupported claim.
 
 The review verifier publishes its manifest only after every chunk has a current
 review. It retains the staging and analyzed manifest versions, chapter title,
-reviewed chunk versions, hashes and report versions. A missing or failed review
+reviewed chunk versions, hashes and report versions. Repeated verification does
+not republish an unchanged manifest. A missing or failed review
 prevents publication; monitor the review queues, dead-letter queues and logs.
 Automated review can still miss mistakes, and it cannot recover content absent
 from PDF extraction.

@@ -74,6 +74,19 @@ class ReviewTest(unittest.TestCase):
             }]}},
         }
 
+    def test_batch_reasoning_block_with_null_text_is_ignored(self):
+        response = self.response()
+        response["output"]["message"]["content"].insert(
+            0, {"text": None, "reasoningContent": {"reasoningText": {"text": "Thinking"}}},
+        )
+        self.assertEqual(review.parse_response(response)["markdown"], "### Topic\n\nReviewed detail.")
+
+        response["output"]["message"]["content"][1]["text"] = (
+            '[{"id": 1, "verdict": "unresolved", "evidence": ""}]'
+        )
+        issues = [{"description": "Check the detail.", "quote": ""}]
+        self.assertEqual(review.parse_issue_check(response, "### Topic", issues), (issues, []))
+
     def replace_first_draft(self):
         draft = "### First\n\nFirst draft.\n\n### Second\n\nSecond draft.\n"
         version = self.s3.put_object(
@@ -161,6 +174,9 @@ class ReviewTest(unittest.TestCase):
         for message in reversed(messages[1:]):
             transfer.analyze(message)
         self.assertEqual(transfer.verify(self.manifest_key)["status"], "verified")
+        manifest_version = self.s3.objects[("reviewed", self.manifest_key)]["version"]
+        self.assertEqual(transfer.verify(self.manifest_key)["status"], "verified")
+        self.assertEqual(self.s3.objects[("reviewed", self.manifest_key)]["version"], manifest_version)
         request = self.bedrock.calls[0]
         self.assertEqual(request["additionalModelRequestFields"]["reasoningConfig"], {
             "type": "enabled", "maxReasoningEffort": "medium",
@@ -206,6 +222,21 @@ class ReviewTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unclosed code fence"):
             transfer.analyze(message)
         self.assertNotIn(("reviewed", message["chunk"]["key"]), self.s3.objects)
+
+    def test_invalid_saved_review_is_replaced_by_a_new_model_response(self):
+        self.enable_review()
+        transfer.transfer(self.manifest_key)
+        message = self.sqs.messages["analyze"][0]
+        saved = self.response(markdown="### Topic\n\n```json\n{", issues=["Check this."])
+        data = json.dumps(saved).encode()
+        digest = hashlib.sha256(data).hexdigest()
+        self.s3.put_object("batch", f"review-check/{digest}.json", data, "application/json")
+        message["review_result_sha256"] = digest
+        self.bedrock.response = self.response()
+        with self.assertLogs(transfer.logger, "WARNING"):
+            transfer.analyze(message)
+        self.assertEqual(len(self.bedrock.calls), 1)
+        self.assertIn(b"Reviewed detail.", self.s3.objects[("reviewed", message["chunk"]["key"])]["body"])
 
     def test_malformed_review_retries_quickly_and_obeys_failure_limit(self):
         self.enable_review()
@@ -373,6 +404,17 @@ class ReviewTest(unittest.TestCase):
                          "<<<END ISSUES>>>\n<<<END>>>")
         self.assertEqual(review.parse_response(response)["issues"], [])
 
+    def test_review_accepts_whitespace_on_marker_lines(self):
+        response = self.response()
+        response["output"]["message"]["content"][0]["text"] = (
+            "<<<MARKDOWN>>>  \n### Topic\n\nReviewed detail.\n"
+            "<<<END>>>  \n\n<<<ISSUES>>>  \nNONE\n<<<END ISSUES>>>"
+        )
+        self.assertEqual(review.parse_response(response), {
+            "markdown": "### Topic\n\nReviewed detail.",
+            "issues": [],
+        })
+
     def test_truncated_review_splits_and_caches_subreviews(self):
         self.enable_review()
         draft = self.replace_first_draft()
@@ -408,6 +450,23 @@ class ReviewTest(unittest.TestCase):
     def test_unsplittable_draft_fails_explicitly(self):
         with self.assertRaisesRegex(ValueError, "cannot be split safely"):
             review.split_draft("```\nlong code\n```\n")
+
+    def test_unsplittable_cached_split_retries_the_model_without_publishing_truncation(self):
+        self.enable_review()
+        transfer.transfer(self.manifest_key)
+        chunk = self.sqs.messages["analyze"][0]["chunk"]
+        draft = "```\nlong code\n```\n"
+        key = transfer.split_review_key(chunk, draft)
+        self.s3.put_object("batch", key, b'{"split":true}', "application/json")
+        with self.assertRaisesRegex(transfer.InvalidModelResponse, "cannot be split safely"):
+            transfer.split_review(chunk, draft, force_split=True)
+        self.bedrock.response = {"stopReason": "max_tokens"}
+        with self.assertRaisesRegex(transfer.InvalidModelResponse, "Unsplittable review was truncated"):
+            transfer.split_review(chunk, draft, force_split=True)
+        self.assertEqual(len(self.bedrock.calls), 1)
+        self.bedrock.response = self.response(markdown="### Topic\n\nReviewed detail.")
+        result = transfer.split_review(chunk, draft, force_split=True)
+        self.assertEqual(result["markdown"], "### Topic\n\nReviewed detail.")
 
     def test_review_normalizes_headings_outside_code_fences(self):
         markdown = "# First\n## Second\n```\n# script\n```\nTitle\n=====\n"

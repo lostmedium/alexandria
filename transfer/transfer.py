@@ -393,7 +393,8 @@ def parse_response(response):
             raise InvalidModelResponse("Model returned malformed output")
         raise ValueError(f"Model did not complete the edit: {response.get('stopReason')}")
     output = "".join(
-        block["text"] for block in response["output"]["message"]["content"] if "text" in block
+        block["text"] for block in response["output"]["message"]["content"]
+        if block.get("text") is not None
     )
     _, output = split_provenance(normalize_markdown(output).strip())
     output = output.strip()
@@ -445,12 +446,17 @@ def check_review_issues(markdown, issues):
         raise InvalidModelResponse(str(error)) from error
 
 
-def save_review_result(chunk, raw, result, response, *, extra_issues=()):
+def validate_review_result(chunk, raw, result):
     output = review_stage.normalize_headings(result["markdown"]).strip()
     if output:
         validate_markdown(output, require_heading=False)
     elif split_provenance(raw.decode("utf-8"))[1].strip() != NO_CONTENT:
-        raise ValueError(f"Review returned empty Markdown: {chunk['key']}")
+        raise InvalidModelResponse(f"Review returned empty Markdown: {chunk['key']}")
+    return output
+
+
+def save_review_result(chunk, raw, result, response, *, extra_issues=()):
+    output = validate_review_result(chunk, raw, result)
     issues, resolved = check_review_issues(output, result["issues"])
     issues.extend(extra_issues)
     if resolved:
@@ -569,6 +575,7 @@ def split_review_key(chunk, draft):
 def split_review(chunk, draft, *, force_split=False):
     key = split_review_key(chunk, draft)
     bucket = os.environ["BATCH_BUCKET"]
+    retry_unsplittable = False
     try:
         body = s3.get_object(Bucket=bucket, Key=key)["Body"]
     except ClientError as error:
@@ -579,14 +586,24 @@ def split_review(chunk, draft, *, force_split=False):
             cached = json.loads(body.read())
         finally:
             body.close()
-        if not cached.get("split"):
+        if cached.get("retry"):
+            force_split = False
+            retry_unsplittable = True
+        elif not cached.get("split"):
             return cached
-        force_split = True
+        else:
+            force_split = True
     if force_split:
+        try:
+            left, right = review_stage.split_draft(draft)
+        except ValueError as error:
+            s3.put_object(
+                Bucket=bucket, Key=key, Body=b'{"retry":true}', ContentType="application/json",
+            )
+            raise InvalidModelResponse(str(error)) from error
         s3.put_object(
             Bucket=bucket, Key=key, Body=b'{"split":true}', ContentType="application/json",
         )
-        left, right = review_stage.split_draft(draft)
         first, second = split_review(chunk, left), split_review(chunk, right)
         result = {
             "markdown": first["markdown"].rstrip() + "\n\n" + second["markdown"].lstrip(),
@@ -613,6 +630,8 @@ def split_review(chunk, draft, *, force_split=False):
             raise RetryLater(str(error)) from error
         raise
     if response.get("stopReason") == "max_tokens":
+        if retry_unsplittable:
+            raise InvalidModelResponse(f"Unsplittable review was truncated: {chunk['key']}")
         return split_review(chunk, draft, force_split=True)
     else:
         result = parse_review_response(response)
@@ -648,9 +667,16 @@ def analyze(message):
                     body.close()
                 if hashlib.sha256(data).hexdigest() != digest:
                     raise ValueError(f"Pending review result does not match its hash: {chunk['key']}")
-                save_response(chunk, raw, provenance, json.loads(data))
-                complete(message)
-                return
+                response = json.loads(data)
+                try:
+                    result = parse_review_response(response)
+                    validate_review_result(chunk, raw, result)
+                except InvalidModelResponse as error:
+                    logger.warning("Retrying invalid saved review for %s: %s", chunk["key"], error)
+                else:
+                    save_review_result(chunk, raw, result, response)
+                    complete(message)
+                    return
             split_requested = message.get("split_review", False)
             if review_stage and not split_requested:
                 try:
@@ -788,6 +814,7 @@ def analyze_batch(message):
                                 continue
                             if review_stage:
                                 parsed = parse_review_response(record["modelOutput"])
+                                validate_review_result(chunk, raw, parsed)
                                 if parsed["issues"]:
                                     data = json.dumps(record["modelOutput"], sort_keys=True).encode()
                                     digest = hashlib.sha256(data).hexdigest()
@@ -968,11 +995,23 @@ def verify(manifest_key, manifest_version=None):
         if review_stage:
             verified_manifest["analyzed_manifest_version"] = version
             verified_manifest["chapter_title"] = manifest["chapter_title"]
-        s3.put_object(
-            Bucket=analyzed_bucket, Key=manifest_key,
-            Body=json.dumps(verified_manifest, sort_keys=True).encode("utf-8"),
-            ContentType="application/json",
-        )
+        try:
+            body = s3.get_object(Bucket=analyzed_bucket, Key=manifest_key)["Body"]
+        except ClientError as error:
+            if not missing(error):
+                raise
+            previous = None
+        else:
+            try:
+                previous = json.loads(body.read())
+            finally:
+                body.close()
+        if previous != verified_manifest:
+            s3.put_object(
+                Bucket=analyzed_bucket, Key=manifest_key,
+                Body=json.dumps(verified_manifest, sort_keys=True).encode("utf-8"),
+                ContentType="application/json",
+            )
         active = {chunk["key"] for chunk in chunks}
         batch = []
         for page in s3.get_paginator("list_objects_v2").paginate(
