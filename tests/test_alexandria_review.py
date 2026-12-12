@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 from aws_cdk import App
 from aws_cdk.assertions import Match, Template
+from botocore.exceptions import ClientError
 
 from alexandria.alexandria_coordination import AlexandriaCoordinationStack
 from alexandria.alexandria_review import AlexandriaReviewStack
@@ -374,7 +375,7 @@ class ReviewTest(unittest.TestCase):
             {"issue": issues[1], "evidence": "Rotate annually."},
         ])
 
-    def test_invalid_retry_of_issue_check_does_not_publish(self):
+    def test_invalid_retry_of_issue_check_keeps_nonverbatim_issue_flagged(self):
         issues = [{"description": "Missing rotation guidance.", "quote": ""}]
         first = {"stopReason": "end_turn", "output": {"message": {"content": [{
             "text": '[{"id": 1, "verdict": "resolved", "evidence": "Rotate yearly."}]',
@@ -384,8 +385,10 @@ class ReviewTest(unittest.TestCase):
         }]}}}
         with patch.object(transfer, "review_stage", review), \
                 patch.object(self.bedrock, "converse", side_effect=[first, invalid, invalid]):
-            with self.assertRaisesRegex(transfer.InvalidModelResponse, "cover every issue"):
-                transfer.check_review_issues("### Topic\n\nRotate annually.", issues)
+            kept, resolved = transfer.check_review_issues("### Topic\n\nRotate annually.", issues)
+        self.assertEqual(resolved, [])
+        self.assertEqual(len(kept), 1)
+        self.assertIn("human review is still required", kept[0]["description"])
 
     def test_incomplete_issue_check_is_retried_without_clearing_issues(self):
         issues = [{"description": "Check the limit.", "quote": ""}]
@@ -401,7 +404,7 @@ class ReviewTest(unittest.TestCase):
         self.assertEqual(kept, issues)
         self.assertEqual(resolved, [])
 
-    def test_invalid_issue_check_does_not_publish(self):
+    def test_failed_issue_check_is_published_with_a_review_warning(self):
         self.enable_review()
         transfer.transfer(self.manifest_key)
         message = self.sqs.messages["analyze"][0]
@@ -410,9 +413,71 @@ class ReviewTest(unittest.TestCase):
             "text": "[]",
         }]}}}
         with patch.object(self.bedrock, "converse", side_effect=[first, check, check]):
-            with self.assertRaisesRegex(transfer.InvalidModelResponse, "cover every issue"):
-                transfer.analyze(message)
-        self.assertNotIn(("reviewed", message["chunk"]["key"]), self.s3.objects)
+            transfer.analyze(message)
+        item = self.s3.objects[("reviewed", message["chunk"]["key"])]
+        report = json.loads(self.s3.objects[("reviewed", item["metadata"]["report-key"])]["body"])
+        self.assertEqual(report["resolved_issues"], [])
+        self.assertEqual(len(report["issues"]), 1)
+        self.assertIn("human review is still required", report["issues"][0]["description"])
+        rendered, _ = output.mark_reviews(item["body"].decode(), report["issues"], 0)
+        self.assertIn("[!WARNING]", rendered)
+        self.assertIn("human review is still required", rendered)
+
+    def test_failed_issue_check_retries_smaller_groups_and_flags_unchecked(self):
+        issues = [{"description": f"Issue {number}", "quote": ""} for number in range(4)]
+        def response(decisions):
+            return {"stopReason": "end_turn", "output": {"message": {"content": [{
+                "text": json.dumps(decisions),
+            }]}}}
+        invalid = response([])
+        first_group = response([
+            {"id": 1, "verdict": "resolved", "evidence": "Limit: 10."},
+            {"id": 2, "verdict": "uncertain", "evidence": ""},
+        ])
+        with patch.object(transfer, "review_stage", review), \
+                patch.object(self.bedrock, "converse", side_effect=[
+                    invalid, invalid, first_group, invalid, invalid,
+                ]) as converse:
+            kept, resolved = transfer.check_review_issues("### Topic\n\nLimit: 10.", issues)
+        self.assertEqual(converse.call_count, 5)
+        requests = [json.loads(call.kwargs["messages"][0]["content"][0]["text"])["issues"]
+                    for call in converse.call_args_list]
+        self.assertEqual(requests, [issues, issues, issues[:2], issues[2:], issues[2:]])
+        self.assertEqual(resolved, [{"issue": issues[0], "evidence": "Limit: 10."}])
+        self.assertEqual(kept[0], issues[1])
+        self.assertEqual([item["quote"] for item in kept[1:]], ["", ""])
+        for issue, original in zip(kept[1:], issues[2:]):
+            self.assertIn(original["description"], issue["description"])
+            self.assertIn("human review is still required", issue["description"])
+
+    def test_smaller_group_retries_nonverbatim_evidence_for_the_right_issue(self):
+        issues = [{"description": "First issue.", "quote": ""},
+                  {"description": "Second issue.", "quote": ""}]
+        def response(decisions):
+            return {"stopReason": "end_turn", "output": {"message": {"content": [{
+                "text": json.dumps(decisions),
+            }]}}}
+        invalid = response([])
+        unresolved = response([{"id": 1, "verdict": "unresolved", "evidence": ""}])
+        nonverbatim = response([{"id": 1, "verdict": "resolved", "evidence": "Limit: 20."}])
+        resolved_response = response([{"id": 1, "verdict": "resolved", "evidence": "Limit: 10."}])
+        with patch.object(transfer, "review_stage", review), \
+                patch.object(self.bedrock, "converse", side_effect=[
+                    invalid, invalid, unresolved, nonverbatim, resolved_response,
+                ]) as converse:
+            kept, resolved = transfer.check_review_issues("### Topic\n\nLimit: 10.", issues)
+        retry = json.loads(converse.call_args.kwargs["messages"][0]["content"][0]["text"])
+        self.assertEqual(retry["issues"], [issues[1]])
+        self.assertEqual(kept, [issues[0]])
+        self.assertEqual(resolved, [{"issue": issues[1], "evidence": "Limit: 10."}])
+
+    def test_issue_check_does_not_hide_bedrock_errors(self):
+        error = ClientError({"Error": {"Code": "AccessDeniedException", "Message": "denied"}},
+                            "Converse")
+        with patch.object(transfer, "review_stage", review), \
+                patch.object(self.bedrock, "converse", side_effect=error):
+            with self.assertRaises(ClientError):
+                transfer.check_review_issues("### Topic", [{"description": "Check.", "quote": ""}])
 
     def test_review_preserves_backslashes_and_rejects_missing_markers(self):
         markdown = "### Path\n\nUse `C:\\new\\file`."

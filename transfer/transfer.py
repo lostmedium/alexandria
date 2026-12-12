@@ -427,12 +427,13 @@ def read_chunk(chunk):
 def check_review_issues(markdown, issues):
     if not issues:
         return [], []
-    def check(pending):
+    def check(pending, *, split=True):
         request = model_input("")
         request["system"] = [{"text": review_stage.ISSUE_CHECK_PROMPT}]
         request["messages"][0]["content"][0]["text"] = json.dumps({
             "final_markdown": markdown, "issues": pending,
         }, ensure_ascii=False)
+        error_message = ""
         for attempt in range(2):
             try:
                 response = bedrock.converse(
@@ -447,23 +448,40 @@ def check_review_issues(markdown, issues):
                 kept, resolved = review_stage.parse_issue_check(
                     response, markdown, pending, nonverbatim=nonverbatim,
                 )
-            except review_stage.IncompleteIssueCheck as error:
-                if attempt == 0:
-                    logger.warning("Retrying incomplete issue check: %s", error)
-                    continue
-                raise InvalidModelResponse(str(error)) from error
             except review_stage.InvalidReviewResponse as error:
-                raise InvalidModelResponse(str(error)) from error
-            return kept, resolved, nonverbatim
-        raise InvalidModelResponse("Issue check did not produce a result")
+                error_message = str(error)
+                if attempt == 0:
+                    logger.warning("Retrying invalid issue check: %s", error)
+                continue
+            return kept, resolved, nonverbatim, set()
+        if split and len(pending) > 1:
+            logger.warning("Retrying issue check in smaller groups: %s", error_message)
+            midpoint = len(pending) // 2
+            left = check(pending[:midpoint], split=False)
+            right = check(pending[midpoint:], split=False)
+            return (
+                left[0] + right[0], left[1] + right[1],
+                left[2] + [(index + midpoint, issue) for index, issue in right[2]],
+                left[3] | {index + midpoint for index in right[3]},
+            )
+        logger.warning("Issue check failed for %d issues; retaining for human review: %s",
+                       len(pending), error_message)
+        marked = [
+            {**issue, "description": (
+                issue["description"] + "\nThe automated issue check could not verify this issue; "
+                "human review is still required."
+            )}
+            for issue in pending
+        ]
+        return marked, [], [], set(range(len(pending)))
 
-    kept, resolved, nonverbatim = check(issues)
+    kept, resolved, nonverbatim, _ = check(issues)
     if nonverbatim:
         logger.warning("Retrying issue check for %d non-verbatim evidence items", len(nonverbatim))
         retry_issues = [dict(issues[index]) for index, _ in nonverbatim]
-        _, retry_resolved, retry_invalid = check(retry_issues)
+        _, retry_resolved, retry_invalid, retry_unchecked = check(retry_issues)
         resolved_ids = {id(result["issue"]) for result in retry_resolved}
-        invalid_indexes = {index for index, _ in retry_invalid}
+        invalid_indexes = {index for index, _ in retry_invalid} | retry_unchecked
         for retry_index, (original_index, marked) in enumerate(nonverbatim):
             position = next(i for i, issue in enumerate(kept) if issue is marked)
             if id(retry_issues[retry_index]) in resolved_ids:
