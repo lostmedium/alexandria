@@ -1140,7 +1140,14 @@ def queue_handler(handler, give_up=None, failure_counter=None):
                 limit = int(os.environ.get("FAILURE_LIMIT", "0"))
                 failures_seen = failure_counter(json.loads(message["body"])) if failure_counter else receives
                 if not limit or failures_seen < limit:
-                    raise
+                    logger.exception("Retrying unexpected failure for %s", message["messageId"])
+                    sqs.change_message_visibility(
+                        QueueUrl=os.environ["QUEUE_URL"],
+                        ReceiptHandle=message["receiptHandle"],
+                        VisibilityTimeout=int(os.environ.get("RETRY_VISIBILITY", "60")),
+                    )
+                    failures.append({"itemIdentifier": message["messageId"]})
+                    continue
                 logger.exception("Analysis failed for %s", message["messageId"])
                 abandon(message, receives)
         return {"batchItemFailures": failures}

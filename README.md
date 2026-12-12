@@ -502,8 +502,11 @@ Each processing and staging queue retains messages for 14 days, uses a 90-minute
 visibility timeout, and sends messages to its own dead-letter queue after 100
 unsuccessful receives. Processing messages encountering a busy lease or a split
 that is still being initialized retry after 30 seconds using SQS partial batch
-failures, rather than waiting for the normal 90-minute visibility timeout. Other processing
-errors still fail the invocation and use the normal visibility timeout.
+failures, rather than waiting for the normal 90-minute visibility timeout.
+Unexpected processing errors also use SQS partial batch failures and retry after
+the configured `RETRY_VISIBILITY` (60 seconds by default; 300 seconds for batch
+analysis). Configured failure limits move repeated failures to their dead-letter
+queues; the queue's 100-receive limit remains a backstop.
 Monitor all queues, dead-letter queues and Lambda logs;
 there are no configured alerts. Investigate and redrive failed messages before
 they expire.

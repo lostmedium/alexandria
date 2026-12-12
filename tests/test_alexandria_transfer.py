@@ -293,8 +293,16 @@ class TransferTest(unittest.TestCase):
         self.chunks.append({"key": key, "version_id": version, "sha256": digest})
         self.publish_manifest()
         transfer.transfer_handler({"source_key": self.source_key}, None)
-        with self.assertRaisesRegex(ValueError, "byte limit"):
-            transfer.analyze_handler(self.sqs_event(self.sqs.messages["analyze"][-1]), None)
+        message = self.sqs.messages["analyze"][-1]
+        event = self.sqs_event(message)
+        event["Records"][0]["attributes"] = {"ApproximateReceiveCount": "3"}
+        with patch.dict(os.environ, {
+            "FAILURE_LIMIT": "3", "DEAD_LETTER_QUEUE_URL": "dlq",
+        }):
+            with self.assertLogs(transfer.logger, "ERROR"):
+                result = transfer.analyze_handler(event, None)
+        self.assertEqual(result, {"batchItemFailures": []})
+        self.assertEqual(self.sqs.messages["dlq"], [message])
         self.assertEqual(self.bedrock.calls, [])
 
     def test_abandoned_chunk_moves_to_dead_letter_queue_and_is_reported(self):
@@ -307,8 +315,13 @@ class TransferTest(unittest.TestCase):
         event = self.sqs_event(first)
         with patch.dict(os.environ, {"FAILURE_LIMIT": "3", "DEAD_LETTER_QUEUE_URL": "dlq"}):
             event["Records"][0]["attributes"] = {"ApproximateReceiveCount": "2"}
-            with self.assertRaisesRegex(ValueError, "max_tokens"):
-                transfer.analyze_handler(event, None)
+            with self.assertLogs(transfer.logger, "ERROR"):
+                self.assertEqual(
+                    transfer.analyze_handler(event, None),
+                    {"batchItemFailures": [{"itemIdentifier": "0"}]},
+                )
+            self.assertEqual(self.sqs.visibility[-1]["VisibilityTimeout"], 60)
+            self.assertNotIn("dlq", self.sqs.messages)
             event["Records"][0]["attributes"] = {"ApproximateReceiveCount": "3"}
             with self.assertLogs(transfer.logger, "ERROR"):
                 self.assertEqual(transfer.analyze_handler(event, None), {"batchItemFailures": []})
@@ -334,6 +347,28 @@ class TransferTest(unittest.TestCase):
             with self.assertLogs(transfer.logger, "ERROR"):
                 self.assertEqual(transfer.analyze_handler(event, None), {"batchItemFailures": []})
         self.assertEqual(len(self.sqs.messages["dlq"]), 1)
+
+    def test_content_filtered_analysis_retries_quickly_then_dead_letters(self):
+        transfer.transfer_handler({"source_key": self.source_key}, None)
+        self.bedrock.response = {
+            "stopReason": "content_filtered", "output": {"message": {"content": []}},
+        }
+        message = self.sqs.messages["analyze"][0]
+        event = self.sqs_event(message)
+        with patch.dict(os.environ, {
+            "FAILURE_LIMIT": "3", "DEAD_LETTER_QUEUE_URL": "dlq",
+        }):
+            with self.assertLogs(transfer.logger, "ERROR"):
+                result = transfer.analyze_handler(event, None)
+            self.assertEqual(result, {"batchItemFailures": [{"itemIdentifier": "0"}]})
+            self.assertEqual(self.sqs.visibility[-1]["QueueUrl"], "own")
+            self.assertEqual(self.sqs.visibility[-1]["VisibilityTimeout"], 60)
+
+            event["Records"][0]["attributes"] = {"ApproximateReceiveCount": "3"}
+            with self.assertLogs(transfer.logger, "ERROR"):
+                result = transfer.analyze_handler(event, None)
+        self.assertEqual(result, {"batchItemFailures": []})
+        self.assertEqual(self.sqs.messages["dlq"], [message])
 
     def test_completion_conflict_defers_analysis_without_abandoning_it(self):
         transfer.transfer_handler({"source_key": self.source_key}, None)
@@ -573,7 +608,9 @@ class TransferTest(unittest.TestCase):
         message = self.sqs.messages["batch-queue"][0]
         event = self.sqs_event(message)
         event["Records"][0]["attributes"] = {"ApproximateReceiveCount": "20"}
-        with patch.dict(os.environ, {"FAILURE_LIMIT": "3", "DEAD_LETTER_QUEUE_URL": "dlq"}):
+        with patch.dict(os.environ, {
+            "FAILURE_LIMIT": "3", "RETRY_VISIBILITY": "300", "DEAD_LETTER_QUEUE_URL": "dlq",
+        }):
             self.assertEqual(transfer.batch_handler(event, None),
                              {"batchItemFailures": [{"itemIdentifier": "0"}]})
             self.batch.error = ClientError(
@@ -584,11 +621,18 @@ class TransferTest(unittest.TestCase):
             self.batch.error = ClientError(
                 {"Error": {"Code": "AccessDeniedException", "Message": "denied"}}, "GetJob",
             )
-            with self.assertRaises(ClientError):
-                transfer.batch_handler(event, None)
+            with self.assertLogs(transfer.logger, "ERROR"):
+                self.assertEqual(
+                    transfer.batch_handler(event, None),
+                    {"batchItemFailures": [{"itemIdentifier": "0"}]},
+                )
+            self.assertEqual(self.sqs.visibility[-1]["VisibilityTimeout"], 300)
             self.assertNotIn("dlq", self.sqs.messages)
-            with self.assertRaises(ClientError):
-                transfer.batch_handler(event, None)
+            with self.assertLogs(transfer.logger, "ERROR"):
+                self.assertEqual(
+                    transfer.batch_handler(event, None),
+                    {"batchItemFailures": [{"itemIdentifier": "0"}]},
+                )
             with self.assertLogs(transfer.logger, "ERROR"):
                 self.assertEqual(transfer.batch_handler(event, None), {"batchItemFailures": []})
             self.assertEqual(self.sqs.messages["dlq"], [message])
