@@ -762,7 +762,17 @@ def analyze(message):
                 if error.response["Error"]["Code"] in RETRYABLE_ERRORS:
                     raise RetryLater(str(error)) from error
                 raise
-            if review_stage and response.get("stopReason") == "max_tokens":
+            split_requested = review_stage and response.get("stopReason") == "max_tokens"
+            if not split_requested:
+                try:
+                    save_response(chunk, raw, provenance, response)
+                except InvalidModelResponse as error:
+                    if not review_stage:
+                        raise
+                    logger.warning("Retrying malformed review as split for %s: %s",
+                                   chunk["key"], error)
+                    split_requested = True
+            if split_requested:
                 result = split_review(chunk, raw.decode("utf-8"), force_split=True)
                 extra_issue = {
                     "description": (
@@ -772,8 +782,6 @@ def analyze(message):
                     "quote": "",
                 }
                 save_review_result(chunk, raw, result, response, extra_issues=[extra_issue])
-            else:
-                save_response(chunk, raw, provenance, response)
     complete(message)
 
 

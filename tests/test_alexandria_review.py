@@ -220,9 +220,28 @@ class ReviewTest(unittest.TestCase):
         transfer.transfer(self.manifest_key)
         message = self.sqs.messages["analyze"][0]
         self.bedrock.response = self.response(markdown="### Topic\n\n```json\n{")
-        with self.assertRaisesRegex(ValueError, "unclosed code fence"):
+        with self.assertRaisesRegex(ValueError, "cannot be split safely"):
             transfer.analyze(message)
         self.assertNotIn(("reviewed", message["chunk"]["key"]), self.s3.objects)
+
+    def test_malformed_review_is_split_and_flagged_for_human_review(self):
+        self.enable_review()
+        self.replace_first_draft()
+        transfer.transfer(self.manifest_key)
+        message = self.sqs.messages["analyze"][0]
+        self.bedrock.response = self.response(markdown="### Topic\n\n```json\n{")
+        with patch.object(transfer, "split_review", return_value={
+            "markdown": "### Topic\n\nReviewed detail.", "issues": [],
+        }) as split_review, self.assertLogs(transfer.logger, "WARNING"):
+            transfer.analyze(message)
+
+        split_review.assert_called_once()
+        self.assertEqual(split_review.call_args.args[0], message["chunk"])
+        self.assertTrue(split_review.call_args.kwargs["force_split"])
+        item = self.s3.objects[("reviewed", message["chunk"]["key"])]
+        report = json.loads(self.s3.objects[("reviewed", item["metadata"]["report-key"])]["body"])
+        self.assertIn("split", report["issues"][-1]["description"])
+        self.assertNotIn(b"```json\n{", item["body"])
 
     def test_invalid_saved_review_is_replaced_by_a_new_model_response(self):
         self.enable_review()
