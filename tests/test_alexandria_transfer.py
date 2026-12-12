@@ -335,6 +335,37 @@ class TransferTest(unittest.TestCase):
                 self.assertEqual(transfer.analyze_handler(event, None), {"batchItemFailures": []})
         self.assertEqual(len(self.sqs.messages["dlq"]), 1)
 
+    def test_completion_conflict_defers_analysis_without_abandoning_it(self):
+        transfer.transfer_handler({"source_key": self.source_key}, None)
+        message = self.sqs.messages["analyze"][0]
+        event = self.sqs_event(message)
+        event["Records"][0]["attributes"] = {"ApproximateReceiveCount": "3"}
+        conflict = ClientError({
+            "Error": {"Code": "TransactionCanceledException", "Message": "conflict"},
+            "CancellationReasons": [{"Code": "None"}, {"Code": "TransactionConflict"}],
+        }, "TransactWriteItems")
+        with patch.dict(os.environ, {
+            "FAILURE_LIMIT": "3", "RETRY_LIMIT": "60", "DEAD_LETTER_QUEUE_URL": "dlq",
+        }):
+            with patch.object(self.dynamodb, "transact_write_items", side_effect=conflict):
+                self.assertEqual(transfer.analyze_handler(event, None),
+                                 {"batchItemFailures": [{"itemIdentifier": "0"}]})
+            self.assertNotIn("dlq", self.sqs.messages)
+            self.assertEqual(self.sqs.visibility[-1]["VisibilityTimeout"], 60)
+            self.assertEqual(transfer.analyze_handler(event, None), {"batchItemFailures": []})
+        self.assertEqual(len(self.bedrock.calls), 1)
+        self.assertEqual(self.dynamodb.items[(message["run"], "RUN")]["done"]["N"], "1")
+
+    def test_completion_conflict_does_not_hide_other_transaction_failures(self):
+        message = {"run": "run", "chunk": self.chunks[0]}
+        error = ClientError({
+            "Error": {"Code": "TransactionCanceledException", "Message": "invalid"},
+            "CancellationReasons": [{"Code": "TransactionConflict"}, {"Code": "ValidationError"}],
+        }, "TransactWriteItems")
+        with patch.object(self.dynamodb, "transact_write_items", side_effect=error):
+            with self.assertRaises(ClientError):
+                transfer.complete(message)
+
     def populate_chunks(self, count):
         for number in range(len(self.chunks) + 1, count + 1):
             body = f"> Source: {self.source_key}\n\n## Topic {number}\n\nText.".encode()
@@ -562,6 +593,50 @@ class TransferTest(unittest.TestCase):
                 self.assertEqual(transfer.batch_handler(event, None), {"batchItemFailures": []})
             self.assertEqual(self.sqs.messages["dlq"], [message])
             self.assertEqual(transfer.retry_failed(self.source_key, 1)["queued"], 100)
+
+    def test_completion_conflict_defers_batch_without_counting_a_failure(self):
+        self.populate_chunks(100)
+        self.publish_manifest()
+        transfer.transfer_handler({"source_key": self.source_key}, None)
+        message = self.sqs.messages["batch-queue"][0]
+        with self.assertRaises(transfer.RetryLater):
+            transfer.analyze_batch(message)
+        job_id = hashlib.sha256(f"{message['run']}\n{message['offset']}".encode()).hexdigest()
+        response = {
+            "stopReason": "end_turn",
+            "output": {"message": {"content": [{"text": "### Topic\n\nDetail."}]}},
+        }
+        records = [json.dumps({"recordId": str(i), "modelOutput": response}) for i in range(100)]
+        self.s3.put_object("batch", f"jobs/{job_id}/output/input.jsonl.out",
+                           "\n".join(records).encode(), "application/jsonl")
+        self.batch.status = "Completed"
+        event = self.sqs_event(message)
+        event["Records"][0]["attributes"] = {"ApproximateReceiveCount": "20"}
+        conflict = ClientError({
+            "Error": {"Code": "TransactionCanceledException", "Message": "conflict"},
+            "CancellationReasons": [{"Code": "None"}, {"Code": "TransactionConflict"}],
+        }, "TransactWriteItems")
+        original_transaction = self.dynamodb.transact_write_items
+        conflicts = iter((False, False, True))
+
+        def transact(**kwargs):
+            if next(conflicts, False):
+                raise conflict
+            return original_transaction(**kwargs)
+
+        with patch.dict(os.environ, {
+            "FAILURE_LIMIT": "3", "RETRY_VISIBILITY": "300", "DEAD_LETTER_QUEUE_URL": "dlq",
+        }):
+            with patch.object(self.dynamodb, "transact_write_items", side_effect=transact):
+                self.assertEqual(transfer.batch_handler(event, None),
+                                 {"batchItemFailures": [{"itemIdentifier": "0"}]})
+            self.assertNotIn((message["run"], f"FAILURES#{job_id}"), self.dynamodb.items)
+            self.assertNotIn("dlq", self.sqs.messages)
+            self.assertEqual(self.sqs.visibility[-1]["VisibilityTimeout"], 300)
+            self.assertEqual(self.dynamodb.items[(message["run"], "RUN")]["done"]["N"], "2")
+            self.assertEqual(transfer.batch_handler(event, None), {"batchItemFailures": []})
+        self.assertEqual(self.dynamodb.items[(message["run"], "RUN")]["done"]["N"], "100")
+        self.assertEqual(len(self.sqs.messages["verify"]), 1)
 
 
 class TransferStackTest(unittest.TestCase):

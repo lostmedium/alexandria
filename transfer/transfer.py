@@ -577,8 +577,14 @@ def complete(message, *, notify=True):
         ])
     except ClientError as error:
         reasons = error.response.get("CancellationReasons") or [{}]
-        if (error.response["Error"]["Code"] != "TransactionCanceledException"
-                or reasons[0].get("Code") != "ConditionalCheckFailed"):
+        if error.response["Error"]["Code"] != "TransactionCanceledException":
+            raise
+        if reasons[0].get("Code") != "ConditionalCheckFailed":
+            codes = [reason.get("Code") for reason in reasons]
+            if "TransactionConflict" in codes and all(
+                code in ("None", "TransactionConflict") for code in codes
+            ):
+                raise RetryLater(str(error)) from error
             raise
     item = dynamodb.get_item(
         TableName=table, Key={"pk": {"S": run}, "sk": {"S": "RUN"}}, ConsistentRead=True,
