@@ -313,7 +313,8 @@ its unchecked issues remain flagged for human review and the failure is logged;
 flagged output can still be published. Malformed review Markdown or missing
 markers is retried as split reviews at safe draft boundaries; successful split
 reviews are flagged for human completeness and boundary checks. If a valid split
-review cannot be produced, it still fails rather than publishing invalid output.
+review cannot be produced, the already-validated analyzed draft is retained and
+published with a human-review warning rather than sending the chunk to the DLQ.
 Cleared issues and their evidence are retained in the versioned report as
 `resolved_issues`. The check can still make mistakes.
 It uses Flex, including for flagged batch results, and incurs additional
@@ -431,16 +432,26 @@ The function names are stack outputs.
 Throttling and temporary Bedrock errors return the message to the queue after
 60 seconds, for up to 60 attempts. Other analysis failures, such as truncated
 or invalid output, get 3 attempts so failing model calls do not keep billing.
-When either limit is reached, the analyze Lambda moves the message to the
-analyze dead-letter queue and counts the chunk as settled. The run therefore
-still finishes, and verification logs `AnalysisIncomplete` with the missing
-chunk keys. The queue's own limit of 100 receives is only a backstop.
+When either limit is reached, the analyze Lambda records the chunk for recovery,
+moves the message to the analyze dead-letter queue and counts it as settled.
+Verification logs `AnalysisIncomplete` and automatically retries recorded
+failures once per manifest. If recovery also fails, investigate the errors and
+manually retry the remaining records by invoking Transfer with the PDF's source
+key. The queue's own limit of 100 receives is only a backstop.
 
-Batch record errors and missing results are logged and recorded in the batch
-bucket. Verification reports incomplete manifests without publishing them.
-It automatically retries failed batch records in complete groups of 100, using
-Flex for the remainder. Automatic recovery runs once per manifest; if recovery
-also fails, investigate the errors and manually retry the remaining records:
+Batch record errors and missing results are also recorded in the batch bucket.
+Verification reports incomplete manifests without publishing them and retries
+failed batch records in complete groups of 100, using Flex for the remainder:
+
+```sh
+aws lambda invoke --region us-east-2 \
+  --function-name <TransferFunctionName> \
+  --cli-binary-format raw-in-base64-out \
+  --payload '{"source_key":"guides/My guide.pdf"}' /dev/stdout
+```
+
+For a batch-specific retry, use a higher `attempt` after the previous retry
+finishes:
 
 ```sh
 aws lambda invoke --region us-east-2 \

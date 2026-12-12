@@ -215,14 +215,59 @@ class ReviewTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no valid name"):
             transfer.transfer(self.manifest_key)
 
-    def test_invalid_review_is_not_published(self):
+    def test_transient_review_repair_failure_is_retried_without_dlq(self):
         self.enable_review()
         transfer.transfer(self.manifest_key)
         message = self.sqs.messages["analyze"][0]
         self.bedrock.response = self.response(markdown="### Topic\n\n```json\n{")
-        with self.assertRaisesRegex(ValueError, "cannot be split safely"):
-            transfer.analyze(message)
+        event = transfer_tests.TransferTest.sqs_event(message)
+        with patch.dict(os.environ, {"FAILURE_LIMIT": "3", "DEAD_LETTER_QUEUE_URL": "dead"}), \
+                patch.object(
+                    transfer, "split_review",
+                    side_effect=transfer.RetryLater("Bedrock unavailable"),
+                ):
+            result = transfer.analyze_handler(event, None)
+        self.assertEqual(result["batchItemFailures"], [{"itemIdentifier": "0"}])
+        self.assertNotIn("dead", self.sqs.messages)
+        self.assertEqual(self.sqs.visibility[-1]["VisibilityTimeout"], 60)
         self.assertNotIn(("reviewed", message["chunk"]["key"]), self.s3.objects)
+
+    def test_unsplittable_review_publishes_analyzed_draft_for_human_review(self):
+        self.enable_review()
+        draft = self.replace_first_draft()
+        transfer.transfer(self.manifest_key)
+        messages = self.sqs.messages["analyze"]
+        first = messages[0]
+        self.bedrock.response = self.response(markdown="### Topic\n\n```json\n{")
+        with patch.object(
+            transfer, "split_review",
+            side_effect=transfer.InvalidModelResponse("Review cannot be split safely"),
+        ), self.assertLogs(transfer.logger, "ERROR"):
+            transfer.analyze(first)
+
+        for message in messages[1:]:
+            self.bedrock.response = self.response()
+            transfer.analyze(message)
+
+        self.assertEqual(transfer.verify(self.manifest_key)["status"], "verified")
+        item = self.s3.objects[("reviewed", first["chunk"]["key"])]
+        self.assertEqual(item["body"].decode().strip(), draft.strip())
+        report = json.loads(
+            self.s3.objects[("reviewed", item["metadata"]["report-key"])]["body"]
+        )
+        self.assertEqual(len(report["issues"]), 1)
+        self.assertIn("Human review is required", report["issues"][0]["description"])
+        with patch.object(output, "s3", self.s3), \
+                patch.object(output, "coordination", self.coordination), \
+                patch.dict(os.environ, {
+                    "REVIEWED_BUCKET": "reviewed", "ANALYZED_BUCKET": "analyzed",
+                    "STAGING_BUCKET": "staging", "OUTPUT_BUCKET": "output",
+                }):
+            output.assemble(self.manifest_key)
+        chapter = self.s3.objects[("output", self.source_key + ".md")]["body"].decode()
+        self.assertIn("First draft.", chapter)
+        self.assertIn("[!WARNING]", chapter)
+        self.assertIn("Human review is required", chapter)
 
     def test_malformed_review_is_split_and_flagged_for_human_review(self):
         self.enable_review()
@@ -258,7 +303,7 @@ class ReviewTest(unittest.TestCase):
         self.assertEqual(len(self.bedrock.calls), 1)
         self.assertIn(b"Reviewed detail.", self.s3.objects[("reviewed", message["chunk"]["key"])]["body"])
 
-    def test_malformed_review_retries_quickly_and_obeys_failure_limit(self):
+    def test_malformed_review_falls_back_without_reaching_dlq(self):
         self.enable_review()
         transfer.transfer(self.manifest_key)
         message = self.sqs.messages["analyze"][0]
@@ -267,20 +312,13 @@ class ReviewTest(unittest.TestCase):
         self.bedrock.response = response
         event = transfer_tests.TransferTest.sqs_event(message)
         with patch.dict(os.environ, {"FAILURE_LIMIT": "3", "DEAD_LETTER_QUEUE_URL": "dead"}):
-            with self.assertLogs(transfer.logger, "WARNING"):
-                result = transfer.analyze_handler(event, None)
-            self.assertEqual(result["batchItemFailures"], [{"itemIdentifier": "0"}])
-            self.assertEqual(self.sqs.visibility[-1]["VisibilityTimeout"], 60)
-            self.bedrock.response = self.response(markdown="### Topic\n\n```json\n{")
-            with self.assertLogs(transfer.logger, "WARNING"):
-                result = transfer.analyze_handler(event, None)
-            self.assertEqual(result["batchItemFailures"], [{"itemIdentifier": "0"}])
-            event["Records"][0]["attributes"] = {"ApproximateReceiveCount": "3"}
             with self.assertLogs(transfer.logger, "ERROR"):
                 result = transfer.analyze_handler(event, None)
             self.assertEqual(result["batchItemFailures"], [])
-        self.assertEqual(len(self.sqs.messages["dead"]), 1)
-        self.assertNotIn(("reviewed", message["chunk"]["key"]), self.s3.objects)
+        self.assertNotIn("dead", self.sqs.messages)
+        item = self.s3.objects[("reviewed", message["chunk"]["key"])]
+        report = json.loads(self.s3.objects[("reviewed", item["metadata"]["report-key"])]["body"])
+        self.assertIn("Human review is required", report["issues"][0]["description"])
 
     def test_issue_check_clears_only_with_verbatim_evidence(self):
         issues = [{"description": "Missing rotation guidance.", "quote": ""},

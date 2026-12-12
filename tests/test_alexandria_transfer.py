@@ -332,6 +332,26 @@ class TransferTest(unittest.TestCase):
                          ("incomplete", [first["chunk"]["key"]]))
         self.assertIn("AnalysisIncomplete", logs.output[0])
         self.assertEqual(len(self.sqs.messages["verify"]), 1)
+        self.assertEqual(len([
+            key for bucket, key in self.s3.objects
+            if bucket == "batch" and key.startswith(f"recovery/{first['run']}/analysis-")
+        ]), 1)
+
+        self.sqs.messages["analyze"].clear()
+        transfer.verify_queued({
+            "manifest_key": first["manifest_key"],
+            "manifest_version": first["manifest_version"],
+        })
+        self.assertEqual(len(self.sqs.messages["analyze"]), 1)
+        recovered = self.sqs.messages["analyze"][0]
+        self.assertEqual(recovered["chunk"], first["chunk"])
+
+        self.bedrock.response = {
+            "stopReason": "end_turn",
+            "output": {"message": {"content": [{"text": "### Topic\\n\\nRecovered."}]}},
+        }
+        transfer.analyze(recovered)
+        self.assertEqual(transfer.verify(self.manifest_key)["status"], "verified")
 
     def test_throttling_defers_message(self):
         transfer.transfer_handler({"source_key": self.source_key}, None)
@@ -696,6 +716,14 @@ class TransferStackTest(unittest.TestCase):
         verify_policy = next(value for key, value in resources.items()
                              if key.startswith("VerifyFunctionServiceRoleDefaultPolicy"))
         verify_statements = verify_policy["Properties"]["PolicyDocument"]["Statement"]
+        analyze_policy = next(value for key, value in resources.items()
+                              if key.startswith("AnalyzeFunctionServiceRoleDefaultPolicy"))
+        analyze_statements = analyze_policy["Properties"]["PolicyDocument"]["Statement"]
+        self.assertTrue(any(
+            "s3:PutObject" in statement.get("Action", [])
+            and "recovery/*" in json.dumps(statement.get("Resource", ""))
+            for statement in analyze_statements
+        ))
         for action, resource in (("dynamodb:PutItem", "Tracking"),
                                  ("s3:GetObject*", "Batch"),
                                  ("sqs:SendMessage", "AnalyzeQueue"),

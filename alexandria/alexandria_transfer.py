@@ -181,6 +181,7 @@ class AlexandriaTransferStack(Stack):
         coordination_table.grant_read_write_data(analyze)
         batch_bucket.grant_read_write(transfer)
         batch_bucket.grant_read_write(batch)
+        batch_bucket.grant_put(analyze, "recovery/*")
         if review_mode:
             batch_bucket.grant_read(analyze, "split-review/*")
             batch_bucket.grant_put(analyze, "split-review/*")

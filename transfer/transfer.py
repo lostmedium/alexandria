@@ -690,12 +690,37 @@ def split_review(chunk, draft, *, force_split=False):
         if result["markdown"].strip():
             validate_markdown(review_stage.normalize_headings(result["markdown"]), require_heading=False)
         else:
-            raise ValueError(f"Split review returned empty Markdown: {chunk['key']}")
+            raise InvalidModelResponse(f"Split review returned empty Markdown: {chunk['key']}")
     s3.put_object(
         Bucket=bucket, Key=key, Body=json.dumps(result).encode("utf-8"),
         ContentType="application/json",
     )
     return result
+
+
+def split_review_with_fallback(chunk, raw):
+    draft = raw.decode("utf-8")
+    try:
+        result = split_review(chunk, draft, force_split=True)
+    except InvalidModelResponse as error:
+        logger.error(
+            "Review repair failed; retaining analyzed draft for human review key=%s: %s",
+            chunk["key"], error,
+        )
+        _, draft = split_provenance(draft)
+        return {"markdown": draft, "issues": []}, {
+            "description": (
+                "Automated review could not safely complete; the analyzed draft was retained. "
+                "Human review is required."
+            ),
+            "quote": "",
+        }
+    return result, {
+        "description": (
+            "This review was split; check fragment boundaries and completeness against the source."
+        ),
+        "quote": "",
+    }
 
 
 def analyze(message):
@@ -742,14 +767,7 @@ def analyze(message):
                 else:
                     split_requested = True
             if split_requested and review_stage:
-                result = split_review(chunk, raw.decode("utf-8"), force_split=True)
-                extra_issue = {
-                    "description": (
-                        "This review was split; "
-                        "check fragment boundaries and completeness against the source."
-                    ),
-                    "quote": "",
-                }
+                result, extra_issue = split_review_with_fallback(chunk, raw)
                 save_review_result(chunk, raw, result, {}, extra_issues=[extra_issue])
                 complete(message)
                 return
@@ -773,14 +791,7 @@ def analyze(message):
                                    chunk["key"], error)
                     split_requested = True
             if split_requested:
-                result = split_review(chunk, raw.decode("utf-8"), force_split=True)
-                extra_issue = {
-                    "description": (
-                        "This review was split; "
-                        "check fragment boundaries and completeness against the source."
-                    ),
-                    "quote": "",
-                }
+                result, extra_issue = split_review_with_fallback(chunk, raw)
                 save_review_result(chunk, raw, result, response, extra_issues=[extra_issue])
     complete(message)
 
@@ -1170,7 +1181,21 @@ def transfer_handler(event, context):
     return results
 
 
-analyze_handler = queue_handler(analyze, give_up=complete)
+def abandon_analysis(message):
+    chunk = message["chunk"]
+    failure_id = hashlib.sha256(
+        f"{message['run']}\n{chunk['key']}".encode()
+    ).hexdigest()
+    s3.put_object(
+        Bucket=os.environ["BATCH_BUCKET"],
+        Key=f"recovery/{message['run']}/analysis-{failure_id}.json",
+        Body=json.dumps([chunk]).encode(),
+        ContentType="application/json",
+    )
+    complete(message)
+
+
+analyze_handler = queue_handler(analyze, give_up=abandon_analysis)
 
 
 def batch_failure_count(message):
