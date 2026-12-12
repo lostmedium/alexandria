@@ -6,7 +6,7 @@ analyzes every staged chunk with Amazon Nova 2 Lite on Amazon Bedrock and writes
 the verified results to an analyzed bucket. A second Nova review compares each
 analysis with its staged source and writes verified results to a reviewed bucket.
 It assembles the reviewed chunks into one Markdown chapter per PDF in an output
-bucket.
+bucket, then uploads it to the `lostmedium/papyrus` GitHub repository.
 
 The downloader checks each PDF's RSS feed daily at 00:00 UTC. S3 events and SQS
 queues start processing when a PDF is uploaded. Staging runs after all parts of
@@ -23,7 +23,8 @@ Docker daemon for the processing images. Install the Python dependencies with
 ```sh
 cdk deploy AlexandriaDynamodbStack AlexandriaCoordinationStack \
   AlexandriaDownloadStack AlexandriaProcessingStack AlexandriaCleanupStack \
-  AlexandriaStagingStack AlexandriaTransferStack AlexandriaReviewStack AlexandriaOutputStack
+  AlexandriaStagingStack AlexandriaTransferStack AlexandriaReviewStack \
+  AlexandriaOutputStack AlexandriaUploadStack
 ```
 
 Deploy outside the download schedule. The cleanup, staging, transfer, review and output
@@ -74,6 +75,7 @@ For example, add the IAM user guide with these string attributes:
   "pk": "PDF#",
   "sk": "PDF#iam-ug.pdf",
   "name": "AWS Identity and Access Management",
+  "topic": "Security",
   "fname": "iam-ug.pdf",
   "link": "https://docs.aws.amazon.com/IAM/latest/UserGuide/iam-ug.pdf",
   "rss": "https://docs.aws.amazon.com/IAM/latest/UserGuide/aws-iam-release-notes.rss",
@@ -87,6 +89,10 @@ parts, Markdown and chunks for that source key, downloads the PDF at `link`,
 and uploads it under `fname`. It updates `lastupdate` only after the upload
 succeeds. The downloader can also be invoked manually with an empty event
 (`{}`).
+
+Each record must also have a nonempty string `topic`, used to group the PDF's
+`name` in the papyrus README. Add `topic` to existing records before enabling
+uploads; missing or invalid topics fail the upload instead of omitting records.
 
 If cleanup or download fails, the date is not updated, but deleted outputs are
 not automatically restored. Failed records are logged and cause the invocation
@@ -359,6 +365,42 @@ aws lambda invoke --region us-east-2 \
   --payload '{"source_key": "guides/My guide.pdf"}' /dev/stdout
 ```
 
+### GitHub upload
+
+`AlexandriaUploadStack` creates the upload Lambda and a Secrets Manager
+secret named `alexandria/github-token` with the plaintext placeholder `<EMPTY>`.
+After deployment, manually replace `<EMPTY>` with your GitHub token as the
+secret's **plaintext value**, not a JSON object. Uploads fail explicitly until
+the placeholder is replaced. Use a
+fine-grained token with access to `lostmedium/papyrus` and repository **Contents:
+read and write** permission. The `GitHubTokenSecretArn` stack output identifies
+the secret. No token value is generated or stored in CDK.
+
+An output bucket object-created event for `.md` files directly invokes the
+upload Lambda. It reads the event's exact S3 version and skips superseded
+versions. The repository path preserves the output key: `iam-ug.pdf.md` becomes
+`scrolls/iam-ug.pdf.md`, and `guides/My guide.pdf.md` becomes
+`scrolls/guides/My guide.pdf.md`. Uploads use the repository's default branch.
+
+Each invocation queries every page of the `pdf` table's `PDF#` partition with
+sort keys beginning `PDF#`; it never scans, and its table permission allows only
+`dynamodb:Query`. The generated `README.md` has one heading per distinct `topic`,
+alphabetically sorted, with each topic's `name` values alphabetically sorted as
+bulleted links to `scrolls/<fname>.md`. Sorting is case-insensitive, with
+deterministic ties. All PDF records are included, even if their output has not
+yet been uploaded. README content is compared with the repository's existing
+bytes and committed only when different. Unchanged chapter files are also
+skipped.
+
+The Lambda runs one invocation at a time to prevent competing upload commits.
+Failed asynchronous events retry twice, with an event age limit of six hours;
+exhausted or expired events go to the retained upload dead-letter queue.
+Populate the secret before producing output, and monitor the queue identified
+by `UploadDeadLetterQueueUrl`. Missing metadata, GitHub authorization errors,
+rate limits and update conflicts fail explicitly. Deployment does not upload
+existing objects; to retry one, invoke `UploadFunctionName` with its S3
+object-created event, including bucket name, URL-encoded key and `versionId`.
+
 ### Running manually
 
 Both Lambdas accept the PDF's source key. This resumes from the staging bucket
@@ -526,6 +568,10 @@ flowchart TD
     RU -->|Complete| Z[(Reviewed bucket: verified manifest)]
     Z -->|Manifest event and SQS| W[Assemble chunks in order]
     W --> X[(Output bucket: complete Markdown)]
+    X -->|S3 object-created event| UP[Upload Lambda]
+    PT[(PDF table: Query only)] --> UP
+    GS[(GitHub token secret)] --> UP
+    UP --> GH[Papyrus: scrolls and topic README]
 ```
 
 The analyzed bucket contains the Nova-edited chunks under their staged keys.

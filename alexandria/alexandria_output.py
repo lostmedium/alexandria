@@ -38,6 +38,7 @@ class AlexandriaOutputStack(Stack):
             removal_policy=RemovalPolicy.RETAIN,
             lifecycle_rules=[s3.LifecycleRule(noncurrent_version_expiration=Duration.days(7))],
         )
+        self.output_bucket_name = output.bucket_name
         dead_letter = sqs.Queue(
             self, "OutputDeadLetterQueue",
             encryption=sqs.QueueEncryption.SQS_MANAGED,

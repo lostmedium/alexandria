@@ -13,6 +13,7 @@ from alexandria.alexandria_coordination import AlexandriaCoordinationStack
 from alexandria.alexandria_transfer import AlexandriaTransferStack
 from alexandria.alexandria_review import AlexandriaReviewStack
 from alexandria.alexandria_output import AlexandriaOutputStack
+from alexandria.alexandria_upload import AlexandriaUploadStack
 
 app = cdk.App()
 
@@ -137,7 +138,7 @@ review_stack = AlexandriaReviewStack(
     )
 )
 
-AlexandriaOutputStack(
+output_stack = AlexandriaOutputStack(
     app, "AlexandriaOutputStack",
     reviewed_bucket_name = review_stack.reviewed_bucket_name,
     review_queue = review_stack.review_queue,
@@ -153,6 +154,19 @@ AlexandriaOutputStack(
         qualifier = 'lukach'
     )
 )
+
+upload_stack = AlexandriaUploadStack(
+    app, "AlexandriaUploadStack",
+    output_bucket_name = output_stack.output_bucket_name,
+    env = cdk.Environment(
+        account = os.getenv('CDK_DEFAULT_ACCOUNT'),
+        region = 'us-east-2'
+    ),
+    synthesizer = cdk.DefaultStackSynthesizer(
+        qualifier = 'lukach'
+    )
+)
+upload_stack.add_stack_dependency(pdf_table_stack)
 
 cdk.Tags.of(app).add('Alias','alexandria')
 cdk.Tags.of(app).add('Domain','lostmedium.com')
