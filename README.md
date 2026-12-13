@@ -116,8 +116,10 @@ processing them as the replacement.
 
 PDFs are split into parts of at most 25 pages using PyMuPDF, without expensive
 deduplication or recompression. Parts convert in parallel using pymupdf4llm's
-native text/table extraction, with ML layout analysis and OCR disabled. This
-fast path uses line-based table detection to retain text in shaded boxes; it
+native text/table extraction, with ML layout analysis and OCR disabled.
+Conversion ignores images to avoid decoding large image resources during
+layout detection; searchable text is retained, but image content is not extracted.
+This fast path uses line-based table detection to retain text in shaded boxes; it
 can render such boxes as tables and can differ from ML layout extraction on
 complex page layouts.
 The Split worker uses 10 GB of memory for faster large-document splitting, and

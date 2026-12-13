@@ -296,6 +296,7 @@ def convert_handler(event, context):
                     logger.info("Extracting Markdown from %s", key)
                     text = pymupdf4llm.to_markdown(
                         document, show_progress=False, table_strategy="lines",
+                        ignore_images=True,
                     )
                     logger.info(
                         "Extracted Markdown from %s in %.1f seconds",

@@ -528,6 +528,23 @@ class ProcessingTest(unittest.TestCase):
         generation = self.coordination.state(source)["generation"]
         self.assertEqual(self.coordination.completed_parts(source, generation), 3)
 
+    def test_native_conversion_does_not_decode_images_for_layout(self):
+        with pymupdf.open() as pdf:
+            page = pdf.new_page()
+            page.insert_text((72, 72), "Searchable guide", fontsize=20)
+            pixmap = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 10, 10))
+            pixmap.clear_with(255)
+            page.insert_image(pymupdf.Rect(72, 100, 172, 200), pixmap=pixmap)
+            self.run_split(self.put_pdf("guide.pdf", pdf.tobytes()))
+        part = next(key for bucket, key in self.s3.objects if bucket == "parts")
+        with patch.object(
+            pymupdf.Page, "get_image_rects",
+            side_effect=AssertionError("Image decoding must not run"),
+        ), patch.dict(os.environ, {"DESTINATION_BUCKET": "markdown"}):
+            processing.convert_handler(self.object_event("parts", part), None)
+        text = self.s3.objects[("markdown", part[:-4] + ".md")]["body"].decode()
+        self.assertIn("Searchable guide", text)
+
     def test_native_conversion_keeps_text_inside_shaded_boxes(self):
         with pymupdf.open() as pdf:
             page = pdf.new_page()
