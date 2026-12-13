@@ -260,8 +260,10 @@ with the source hash, source version, prompt hash, model ID and output hash in
 its metadata. Very short outputs relative to the input are logged as
 `HighCompression` for review.
 
-Chunks larger than 100,000 UTF-8 bytes are rejected; this is a byte limit,
-not an exact token count. Processing normally caps chunks at 15,000 characters.
+Source chunks larger than 100,000 UTF-8 bytes are rejected. During review,
+analyzed drafts may be up to 256,000 bytes; the staged source retains the
+100,000-byte limit. These are byte limits, not exact token counts. Processing
+normally caps chunks at 15,000 characters.
 Global CRIS can route requests from `us-east-2` to other AWS Regions; review data
 residency requirements and any Region-restricting SCP. The account must have
 access to Nova 2 Lite and sufficient batch and Flex quotas. AWS lists Nova 2 Lite
@@ -441,6 +443,11 @@ Verification logs `AnalysisIncomplete` and automatically retries recorded
 failures once per manifest. If recovery also fails, investigate the errors and
 manually retry the remaining records by invoking Transfer with the PDF's source
 key. The queue's own limit of 100 receives is only a backstop.
+
+If analysis or review is content-filtered, the original staged chunk is carried
+through without further model calls and published in a fenced block with a
+human-review warning. It is extracted source, not analyzed or reviewed notes.
+Ensure you have the rights to reproduce the source in the output.
 
 Batch record errors and missing results are also recorded in the batch bucket.
 Verification reports incomplete manifests without publishing them and retries

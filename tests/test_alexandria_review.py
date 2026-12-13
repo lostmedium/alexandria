@@ -88,18 +88,161 @@ class ReviewTest(unittest.TestCase):
         issues = [{"description": "Check the detail.", "quote": ""}]
         self.assertEqual(review.parse_issue_check(response, "### Topic", issues), (issues, []))
 
-    def replace_first_draft(self):
-        draft = "### First\n\nFirst draft.\n\n### Second\n\nSecond draft.\n"
+    def replace_first_draft(self, draft=None, *, content_filtered=False):
+        draft = draft or "### First\n\nFirst draft.\n\n### Second\n\nSecond draft.\n"
         version = self.s3.put_object(
             "analyzed", self.chunks[0]["key"], draft.encode(), "text/markdown",
         )["VersionId"]
         manifest = json.loads(self.s3.objects[("analyzed", self.manifest_key)]["body"])
-        manifest["chunks"][0]["version_id"] = version
-        manifest["chunks"][0]["sha256"] = hashlib.sha256(draft.encode()).hexdigest()
+        chunk = next(c for c in manifest["chunks"] if c["key"] == self.chunks[0]["key"])
+        chunk["version_id"] = version
+        chunk["sha256"] = hashlib.sha256(draft.encode()).hexdigest()
+        if content_filtered:
+            chunk["content_filtered"] = True
         self.s3.put_object(
             "analyzed", self.manifest_key, json.dumps(manifest).encode(), "application/json",
         )
         return draft
+
+    def test_large_review_draft_is_allowed_but_source_limit_is_retained(self):
+        self.enable_review()
+        chunk = transfer.current_manifest(self.manifest_key)[0]["chunks"][0]
+        draft = b"### Topic\n\n" + b"x" * (transfer.MAX_CHUNK_BYTES + 50000)
+        chunk["version_id"] = self.s3.put_object(
+            "analyzed", chunk["key"], draft, "text/markdown",
+        )["VersionId"]
+        chunk["sha256"] = hashlib.sha256(draft).hexdigest()
+
+        raw, text, provenance = transfer.read_chunk(chunk)
+
+        self.assertEqual(raw, draft)
+        self.assertIn(draft.decode(), text)
+        self.assertEqual(provenance, "")
+
+        oversized_source = b"x" * (transfer.MAX_CHUNK_BYTES + 1)
+        chunk["source_version_id"] = self.s3.put_object(
+            "staging", chunk["key"], oversized_source, "text/markdown",
+        )["VersionId"]
+        chunk["original_sha256"] = hashlib.sha256(oversized_source).hexdigest()
+        with self.assertRaisesRegex(ValueError, "Staged source is too large"):
+            transfer.read_chunk(chunk)
+
+    def test_filtered_draft_skips_bedrock_and_routes_through_review_warning(self):
+        transfer_tests.TransferTest.populate_chunks(self, 100)
+        self.publish_manifest()
+        self.enable_review()
+        self.replace_first_draft("source", content_filtered=True)
+
+        result = transfer.transfer(self.manifest_key)
+
+        self.assertEqual((result["batch"], result["flex"]), (0, 100))
+        message = next(
+            item for item in self.sqs.messages["analyze"]
+            if item["chunk"]["key"] == self.chunks[0]["key"]
+        )
+        transfer.analyze(message)
+
+        reviewed = self.s3.objects[("reviewed", message["chunk"]["key"])]
+        reviewed_text = reviewed["body"].decode()
+        report_key = reviewed["metadata"]["report-key"]
+        report = json.loads(self.s3.objects[("reviewed", report_key)]["body"])
+        self.assertEqual(self.bedrock.calls, [])
+        source = self.s3.objects[("staging", message["chunk"]["key"])]["body"].decode()
+        self.assertIn(source, reviewed_text)
+        self.assertEqual(report["issues"], [transfer.CONTENT_FILTER_ISSUE])
+
+    def test_filtered_source_reaches_output_with_warning_and_intact_fences(self):
+        source = "> Source: guides/a.pdf\n\n# Original\n\n````json\n{\"example\": true}\n```"
+        self.replace_source(0, source)
+        self.enable_review()
+        self.replace_first_draft(source, content_filtered=True)
+        transfer.transfer(self.manifest_key)
+        messages = self.sqs.messages["analyze"]
+        first = next(m for m in messages if m["chunk"]["key"] == self.chunks[0]["key"])
+        transfer.analyze(first)
+        self.assertEqual(self.bedrock.calls, [])
+        self.bedrock.response = self.response()
+        for message in messages:
+            if message is not first:
+                transfer.analyze(message)
+        self.assertEqual(transfer.verify(self.manifest_key)["status"], "verified")
+
+        with patch.object(output, "s3", self.s3), \
+                patch.object(output, "coordination", self.coordination), \
+                patch.dict(os.environ, {
+                    "REVIEWED_BUCKET": "reviewed", "ANALYZED_BUCKET": "analyzed",
+                    "STAGING_BUCKET": "staging", "OUTPUT_BUCKET": "output",
+                }):
+            output.assemble(self.manifest_key)
+        chapter = self.s3.objects[("output", self.source_key + ".md")]["body"].decode()
+        self.assertIn(source, chapter)
+        self.assertIn("`````text\n", chapter)
+        self.assertIn("[!WARNING]", chapter)
+        self.assertIn(transfer.CONTENT_FILTER_ISSUE["description"], chapter)
+
+    def test_content_filtered_review_preserves_original_source(self):
+        self.enable_review()
+        transfer.transfer(self.manifest_key)
+        message = self.sqs.messages["analyze"][0]
+        self.bedrock.response = {
+            "stopReason": "content_filtered", "output": {"message": {"content": []}},
+        }
+        transfer.analyze(message)
+        item = self.s3.objects[("reviewed", message["chunk"]["key"])]
+        source = self.s3.objects[("staging", message["chunk"]["key"])]["body"].decode()
+        report = json.loads(self.s3.objects[("reviewed", item["metadata"]["report-key"])]["body"])
+        self.assertIn(source, item["body"].decode())
+        self.assertEqual(report["issues"], [transfer.CONTENT_FILTER_ISSUE])
+        self.assertEqual(len(self.bedrock.calls), 1)
+
+    def test_content_filtered_split_review_preserves_original_source(self):
+        self.enable_review()
+        self.replace_first_draft()
+        transfer.transfer(self.manifest_key)
+        message = self.sqs.messages["analyze"][0]
+        truncated = {"stopReason": "max_tokens", "output": {"message": {"content": []}}}
+        filtered = {"stopReason": "content_filtered", "output": {"message": {"content": []}}}
+        with patch.object(self.bedrock, "converse", side_effect=[truncated, filtered]) as converse:
+            transfer.analyze(message)
+        item = self.s3.objects[("reviewed", message["chunk"]["key"])]
+        source = self.s3.objects[("staging", message["chunk"]["key"])]["body"].decode()
+        report = json.loads(self.s3.objects[("reviewed", item["metadata"]["report-key"])]["body"])
+        self.assertIn(source, item["body"].decode())
+        self.assertEqual(report["issues"], [transfer.CONTENT_FILTER_ISSUE])
+        self.assertEqual(converse.call_count, 2)
+
+    def test_content_filtered_batch_review_preserves_original_source(self):
+        for number in range(4, 101):
+            body = f"Source {number}".encode()
+            digest = hashlib.sha256(body).hexdigest()
+            key = f"{self.prefix}revision-r__generation-g__part-000001-chunk-{number:06d}-{digest}.md"
+            version = self.s3.put_object("staging", key, body, "text/markdown")["VersionId"]
+            self.chunks.append({"key": key, "version_id": version, "sha256": digest})
+        self.publish_manifest()
+        self.enable_review()
+        transfer.transfer(self.manifest_key)
+        message = self.sqs.messages["batch-queue"][0]
+        with self.assertRaises(transfer.RetryLater):
+            transfer.analyze_batch(message)
+        job_id = hashlib.sha256(f"{message['run']}\n{message['offset']}".encode()).hexdigest()
+        filtered = {"stopReason": "content_filtered", "output": {"message": {"content": []}}}
+        records = [
+            json.dumps({"recordId": str(i), "modelOutput": filtered if i == 0 else self.response()})
+            for i in range(100)
+        ]
+        self.s3.put_object(
+            "batch", f"jobs/{job_id}/output/input.jsonl.out",
+            "\n".join(records).encode(), "application/jsonl",
+        )
+        self.batch.status = "Completed"
+        transfer.analyze_batch(message)
+        key = message["chunks"][0]["key"]
+        item = self.s3.objects[("reviewed", key)]
+        report = json.loads(self.s3.objects[("reviewed", item["metadata"]["report-key"])]["body"])
+        self.assertIn(self.s3.objects[("staging", key)]["body"].decode(), item["body"].decode())
+        self.assertEqual(report["issues"], [transfer.CONTENT_FILTER_ISSUE])
+        self.assertEqual(self.bedrock.calls, [])
+        self.assertEqual(transfer.verify(self.manifest_key)["status"], "verified")
 
     def replace_source(self, index, text):
         chunk = self.chunks[index]

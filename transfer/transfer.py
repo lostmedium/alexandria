@@ -25,6 +25,7 @@ bedrock = boto3.client("bedrock-runtime", config=Config(
 batch_client = boto3.client("bedrock")
 
 MAX_CHUNK_BYTES = 100000
+MAX_REVIEW_DRAFT_BYTES = 256000
 BATCH_SIZE = 100
 HIGH_COMPRESSION_RATIO = 0.15
 RUN_TTL_SECONDS = 30 * 24 * 60 * 60
@@ -35,6 +36,13 @@ RETRYABLE_ERRORS = {
 PROVENANCE = re.compile(r"> (?:Source|Part|Document|Section): .*|> Chunk \d+ of \d+")
 
 NO_CONTENT = "> **Technical Content:** None in this section."
+CONTENT_FILTER_ISSUE = {
+    "description": (
+        "Automated processing was blocked by the model's content filter. "
+        "The original extracted source is shown without a completed review; human review is required."
+    ),
+    "quote": "",
+}
 
 SYSTEM_PROMPT = """You are a senior AWS technical writer. Turn this extracted documentation
 fragment into concise, accurate foundation notes for an expert-level guide.
@@ -97,6 +105,10 @@ class RetryLater(RuntimeError):
 
 
 class InvalidModelResponse(ValueError):
+    pass
+
+
+class ContentFiltered(ValueError):
     pass
 
 
@@ -196,6 +208,8 @@ def analysis(chunk):
         "key": chunk["key"], "version_id": head.get("VersionId"),
         "source_sha256": chunk["sha256"], "sha256": metadata.get("sha256"),
     }
+    if metadata.get("content-filtered") == "true":
+        result["content_filtered"] = True
     if review_stage:
         result["report_key"] = metadata["report-key"]
         result["report_version"] = metadata["report-version"]
@@ -274,7 +288,13 @@ def transfer(manifest_key, manifest_version=None):
             "manifest_key": manifest_key, "manifest_version": version, "run": run,
             "chunks": len(chunks), "queued": 0, "skipped": len(chunks), "batch": 0, "flex": 0,
         }
-    batch_count = len(pending) // BATCH_SIZE * BATCH_SIZE
+    filtered_review = [
+        chunk for chunk in pending if review_stage and chunk.get("content_filtered")
+    ]
+    batchable = [
+        chunk for chunk in pending if not (review_stage and chunk.get("content_filtered"))
+    ]
+    batch_count = len(batchable) // BATCH_SIZE * BATCH_SIZE
     if batch_count:
         state = dynamodb.get_item(
             TableName=os.environ["TRACKING_TABLE"],
@@ -287,10 +307,10 @@ def transfer(manifest_key, manifest_version=None):
             QueueUrl=os.environ["BATCH_QUEUE_URL"],
             MessageBody=json.dumps({
                 "run": run, "manifest_key": manifest_key, "manifest_version": version,
-                "chunks": pending[offset:offset + BATCH_SIZE], "offset": offset,
+                "chunks": batchable[offset:offset + BATCH_SIZE], "offset": offset,
             }),
         )
-    flex = pending[batch_count:]
+    flex = filtered_review + batchable[batch_count:]
     for offset in range(0, len(flex), 10):
         entries = [{
             "Id": str(index),
@@ -402,16 +422,29 @@ def parse_response(response):
     return output
 
 
+def invoke_model(text):
+    try:
+        return bedrock.converse(
+            modelId=os.environ["MODEL_ID"], serviceTier={"type": "flex"},
+            **model_input(text),
+        )
+    except ClientError as error:
+        if error.response["Error"]["Code"] in RETRYABLE_ERRORS:
+            raise RetryLater(str(error)) from error
+        raise
+
+
 def read_chunk(chunk):
     body = s3.get_object(
         Bucket=os.environ["STAGING_BUCKET"], Key=chunk["key"], VersionId=chunk["version_id"],
     )["Body"]
+    max_bytes = MAX_REVIEW_DRAFT_BYTES if review_stage else MAX_CHUNK_BYTES
     try:
-        raw = body.read(MAX_CHUNK_BYTES + 1)
+        raw = body.read(max_bytes + 1)
     finally:
         body.close()
-    if len(raw) > MAX_CHUNK_BYTES:
-        raise ValueError(f"Chunk exceeds the {MAX_CHUNK_BYTES}-byte limit: {chunk['key']}")
+    if len(raw) > max_bytes:
+        raise ValueError(f"Chunk exceeds the {max_bytes}-byte limit: {chunk['key']}")
     if hashlib.sha256(raw).hexdigest() != chunk["sha256"]:
         raise ValueError(f"Staged chunk does not match its manifest hash: {chunk['key']}")
     text = raw.decode("utf-8")
@@ -522,6 +555,16 @@ def save_review_result(chunk, raw, result, response, *, extra_issues=()):
     save_output(chunk, raw, "", output, response, report_key, report["VersionId"])
 
 
+def filtered_review_result(chunk):
+    source = review_stage.source_text(s3, chunk, MAX_CHUNK_BYTES)
+    longest = max((len(run) for run in re.findall(r"`+", source)), default=0)
+    fence = "`" * max(3, longest + 1)
+    draft = f"{fence}text\n{source}"
+    if not draft.endswith("\n"):
+        draft += "\n"
+    return {"markdown": draft + fence, "issues": []}
+
+
 def parse_review_response(response):
     try:
         return review_stage.parse_response(response)
@@ -548,7 +591,10 @@ def save_contents_only(chunk, raw, provenance):
     return True
 
 
-def save_output(chunk, raw, provenance, output, response, report_key=None, report_version=None):
+def save_output(
+    chunk, raw, provenance, output, response, report_key=None, report_version=None,
+    *, content_filtered=False,
+):
     data = (f"{provenance}\n\n{output}\n" if provenance else f"{output}\n").encode("utf-8")
     ratio = len(data) / len(raw)
     if ratio < HIGH_COMPRESSION_RATIO and output != NO_CONTENT:
@@ -563,6 +609,8 @@ def save_output(chunk, raw, provenance, output, response, report_key=None, repor
             "original-sha256": chunk["original_sha256"],
             "report-key": report_key, "report-version": report_version,
         })
+    if content_filtered:
+        metadata["content-filtered"] = "true"
     s3.put_object(
         Bucket=os.environ["ANALYZED_BUCKET"], Key=chunk["key"], Body=data,
         ContentType="text/markdown; charset=utf-8",
@@ -685,6 +733,8 @@ def split_review(chunk, draft, *, force_split=False):
         if retry_unsplittable:
             raise InvalidModelResponse(f"Unsplittable review was truncated: {chunk['key']}")
         return split_review(chunk, draft, force_split=True)
+    elif response.get("stopReason") == "content_filtered":
+        raise ContentFiltered(f"Review was content-filtered: {chunk['key']}")
     else:
         result = parse_review_response(response)
         if result["markdown"].strip():
@@ -702,6 +752,8 @@ def split_review_with_fallback(chunk, raw):
     draft = raw.decode("utf-8")
     try:
         result = split_review(chunk, draft, force_split=True)
+    except ContentFiltered:
+        return filtered_review_result(chunk), CONTENT_FILTER_ISSUE
     except InvalidModelResponse as error:
         logger.error(
             "Review repair failed; retaining analyzed draft for human review key=%s: %s",
@@ -728,6 +780,13 @@ def analyze(message):
     with coordination.locked(hashlib.sha256(chunk["key"].encode()).hexdigest()):
         if analysis(chunk) is None:
             raw, text, provenance = read_chunk(chunk)
+            if review_stage and chunk.get("content_filtered"):
+                save_review_result(
+                    chunk, raw, filtered_review_result(chunk), {},
+                    extra_issues=[CONTENT_FILTER_ISSUE],
+                )
+                complete(message)
+                return
             if save_contents_only(chunk, raw, provenance):
                 complete(message)
                 return
@@ -771,15 +830,26 @@ def analyze(message):
                 save_review_result(chunk, raw, result, {}, extra_issues=[extra_issue])
                 complete(message)
                 return
-            try:
-                response = bedrock.converse(
-                    modelId=os.environ["MODEL_ID"], serviceTier={"type": "flex"},
-                    **model_input(text),
+            response = (
+                {} if not review_stage and message.get("content_filter_retry") else invoke_model(text)
+            )
+            if not review_stage and (
+                message.get("content_filter_retry")
+                or response.get("stopReason") == "content_filtered"
+            ):
+                save_output(
+                    chunk, raw, "", raw.decode("utf-8"), response,
+                    content_filtered=True,
                 )
-            except ClientError as error:
-                if error.response["Error"]["Code"] in RETRYABLE_ERRORS:
-                    raise RetryLater(str(error)) from error
-                raise
+                complete(message)
+                return
+            if review_stage and response.get("stopReason") == "content_filtered":
+                save_review_result(
+                    chunk, raw, filtered_review_result(chunk), response,
+                    extra_issues=[CONTENT_FILTER_ISSUE],
+                )
+                complete(message)
+                return
             split_requested = review_stage and response.get("stopReason") == "max_tokens"
             if not split_requested:
                 try:
@@ -883,6 +953,20 @@ def analyze_batch(message):
                             raw, _, provenance = read_chunk(chunk)
                             if save_contents_only(chunk, raw, provenance):
                                 continue
+                            if (not review_stage
+                                    and record["modelOutput"].get("stopReason") == "content_filtered"):
+                                save_output(
+                                    chunk, raw, "", raw.decode("utf-8"), record["modelOutput"],
+                                    content_filtered=True,
+                                )
+                                continue
+                            if (review_stage
+                                    and record["modelOutput"].get("stopReason") == "content_filtered"):
+                                save_review_result(
+                                    chunk, raw, filtered_review_result(chunk),
+                                    record["modelOutput"], extra_issues=[CONTENT_FILTER_ISSUE],
+                                )
+                                continue
                             if review_stage:
                                 parsed = parse_review_response(record["modelOutput"])
                                 validate_review_result(chunk, raw, parsed)
@@ -930,7 +1014,10 @@ def analyze_batch(message):
             }),
         )
     ready = False
-    deferred = {chunk["key"] for chunk in split} | {chunk["key"] for chunk, _ in checks}
+    deferred = (
+        {chunk["key"] for chunk in split}
+        | {chunk["key"] for chunk, _ in checks}
+    )
     for chunk in chunks:
         if chunk["key"] in deferred:
             continue
@@ -981,11 +1068,17 @@ def retry_failed(source_key, attempt, *, manifest_version=None, automatic=False)
                     failed[chunk["key"]] = chunk
         chunks = [failed[key] for key in sorted(failed)]
         pending = [chunk for chunk, result in zip(chunks, analyses(chunks)) if result is None]
-        batch_count = len(pending) // BATCH_SIZE * BATCH_SIZE
+        filtered_review = [
+            chunk for chunk in pending if review_stage and chunk.get("content_filtered")
+        ]
+        batchable = [
+            chunk for chunk in pending if not (review_stage and chunk.get("content_filtered"))
+        ]
+        batch_count = len(batchable) // BATCH_SIZE * BATCH_SIZE
         if batch_count and int(state["expires"]["N"]) <= int(time.time()) + 48 * 60 * 60:
             raise RuntimeError(f"Tracking state expires too soon for batch recovery: {manifest_key}")
         for offset in range(0, batch_count, BATCH_SIZE):
-            group = pending[offset:offset + BATCH_SIZE]
+            group = batchable[offset:offset + BATCH_SIZE]
             fingerprint = hashlib.sha256(
                 "\n".join(chunk["key"] for chunk in group).encode()
             ).hexdigest()
@@ -993,10 +1086,11 @@ def retry_failed(source_key, attempt, *, manifest_version=None, automatic=False)
                 QueueUrl=os.environ["BATCH_QUEUE_URL"],
                 MessageBody=json.dumps({
                     "run": run, "manifest_key": manifest_key, "manifest_version": version,
-                    "chunks": group, "offset": f"retry-{attempt}-{fingerprint}",
+                    "chunks": batchable[offset:offset + BATCH_SIZE],
+                    "offset": f"retry-{attempt}-{fingerprint}",
                 }),
             )
-        flex = pending[batch_count:]
+        flex = filtered_review + batchable[batch_count:]
         for offset in range(0, len(flex), 10):
             entries = [{
                 "Id": str(index),

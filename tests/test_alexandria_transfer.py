@@ -368,27 +368,74 @@ class TransferTest(unittest.TestCase):
                 self.assertEqual(transfer.analyze_handler(event, None), {"batchItemFailures": []})
         self.assertEqual(len(self.sqs.messages["dlq"]), 1)
 
-    def test_content_filtered_analysis_retries_quickly_then_dead_letters(self):
+    def test_content_filtered_analysis_preserves_source_without_retry(self):
         transfer.transfer_handler({"source_key": self.source_key}, None)
         self.bedrock.response = {
             "stopReason": "content_filtered", "output": {"message": {"content": []}},
         }
         message = self.sqs.messages["analyze"][0]
-        event = self.sqs_event(message)
-        with patch.dict(os.environ, {
-            "FAILURE_LIMIT": "3", "DEAD_LETTER_QUEUE_URL": "dlq",
-        }):
-            with self.assertLogs(transfer.logger, "ERROR"):
-                result = transfer.analyze_handler(event, None)
-            self.assertEqual(result, {"batchItemFailures": [{"itemIdentifier": "0"}]})
-            self.assertEqual(self.sqs.visibility[-1]["QueueUrl"], "own")
-            self.assertEqual(self.sqs.visibility[-1]["VisibilityTimeout"], 60)
+        result = transfer.analyze_handler(self.sqs_event(message), None)
 
-            event["Records"][0]["attributes"] = {"ApproximateReceiveCount": "3"}
-            with self.assertLogs(transfer.logger, "ERROR"):
-                result = transfer.analyze_handler(event, None)
         self.assertEqual(result, {"batchItemFailures": []})
-        self.assertEqual(self.sqs.messages["dlq"], [message])
+        output = self.s3.objects[("analyzed", message["chunk"]["key"])]
+        source = self.s3.objects[("staging", message["chunk"]["key"])]["body"]
+        self.assertEqual(output["body"], source + b"\n")
+        self.assertEqual(output["metadata"]["content-filtered"], "true")
+        self.assertEqual(len(self.bedrock.calls), 1)
+
+    def test_known_filtered_chunk_can_be_recovered_without_model_call(self):
+        transfer.transfer_handler({"source_key": self.source_key}, None)
+        message = {**self.sqs.messages["analyze"][0], "content_filter_retry": True}
+        transfer.analyze(message)
+
+        output = self.s3.objects[("analyzed", message["chunk"]["key"])]
+        source = self.s3.objects[("staging", message["chunk"]["key"])]["body"]
+        self.assertEqual(output["body"], source + b"\n")
+        self.assertEqual(output["metadata"]["content-filtered"], "true")
+        self.assertEqual(self.bedrock.calls, [])
+
+    def test_content_filtered_batch_record_preserves_source(self):
+        self.populate_chunks(100)
+        self.publish_manifest()
+        result = transfer.transfer_handler({"source_key": self.source_key}, None)
+        message = self.sqs.messages["batch-queue"][0]
+        with self.assertRaises(transfer.RetryLater):
+            transfer.analyze_batch(message)
+
+        job_id = hashlib.sha256(f"{message['run']}\n{message['offset']}".encode()).hexdigest()
+        successful = {
+            "stopReason": "end_turn",
+            "output": {"message": {"content": [{"text": "### Topic\n\nDetail."}]}},
+        }
+        filtered = {
+            "stopReason": "content_filtered",
+            "output": {"message": {"content": []}},
+            "usage": {"inputTokens": 10, "outputTokens": 0},
+        }
+        records = [
+            json.dumps({
+                "recordId": str(index),
+                "modelOutput": filtered if index == 0 else successful,
+            })
+            for index in range(100)
+        ]
+        self.s3.put_object(
+            "batch", f"jobs/{job_id}/output/input.jsonl.out",
+            "\n".join(records).encode(), "application/jsonl",
+        )
+        self.batch.status = "Completed"
+        transfer.analyze_batch(message)
+
+        self.assertNotIn("analyze", self.sqs.messages)
+        self.assertEqual(self.dynamodb.items[(result["run"], "RUN")]["done"]["N"], "100")
+        key = message["chunks"][0]["key"]
+        output = self.s3.objects[("analyzed", key)]
+        self.assertEqual(output["body"], self.s3.objects[("staging", key)]["body"] + b"\n")
+        self.assertEqual(output["metadata"]["content-filtered"], "true")
+        self.assertEqual(transfer.verify(self.manifest_key)["status"], "verified")
+        manifest = json.loads(self.s3.objects[("analyzed", self.manifest_key)]["body"])
+        filtered_chunk = next(c for c in manifest["chunks"] if c["key"] == key)
+        self.assertTrue(filtered_chunk["content_filtered"])
 
     def test_completion_conflict_defers_analysis_without_abandoning_it(self):
         transfer.transfer_handler({"source_key": self.source_key}, None)
