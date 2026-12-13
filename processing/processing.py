@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import tempfile
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -27,7 +28,7 @@ sqs = boto3.client("sqs")
 lambda_client = boto3.client(
     "lambda", config=Config(read_timeout=900, retries={"total_max_attempts": 1}),
 )
-PAGE_LIMIT = 50
+PAGE_LIMIT = 25
 CHUNK_LIMIT = 15000
 WORK_DIR = Path(tempfile.gettempdir()) / "alexandria-processing"
 pymupdf4llm.use_layout(False)
@@ -283,10 +284,22 @@ def convert_handler(event, context):
                 continue
             with workdir() as directory:
                 source = directory / "part.pdf"
+                started = time.monotonic()
+                logger.info("Downloading PDF part %s", key)
                 metadata = download(bucket, key, source, version=obj.get("versionId"))
+                logger.info("Downloaded PDF part %s in %.1f seconds", key, time.monotonic() - started)
+                started = time.monotonic()
+                logger.info("Opening PDF part %s", key)
                 with pymupdf.open(source) as document:
+                    logger.info("Opened PDF part %s in %.1f seconds", key, time.monotonic() - started)
+                    started = time.monotonic()
+                    logger.info("Extracting Markdown from %s", key)
                     text = pymupdf4llm.to_markdown(
                         document, show_progress=False, table_strategy="lines",
+                    )
+                    logger.info(
+                        "Extracted Markdown from %s in %.1f seconds",
+                        key, time.monotonic() - started,
                     )
                 if not text.strip():
                     raise ValueError(f"No Markdown extracted from {key}")

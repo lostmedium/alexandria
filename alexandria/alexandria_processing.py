@@ -95,7 +95,7 @@ class AlexandriaProcessingStack(Stack):
                     cmd=[handler],
                 ),
                 timeout=Duration.minutes(15),
-                memory_size=4096,
+                memory_size=10_240 if name == "Split" else 4096,
                 ephemeral_storage_size=Size.gibibytes(10),
                 environment={
                     "DESTINATION_BUCKET": destination.bucket_name,
@@ -128,6 +128,7 @@ class AlexandriaProcessingStack(Stack):
                 chunks.grant_delete(function)
             function.add_event_source(event_sources.SqsEventSource(
                 queue, batch_size=1, report_batch_item_failures=True,
+                max_concurrency=10 if name == "Convert" else None,
             ))
             filters = [s3.NotificationKeyFilter(suffix=suffix)] if suffix else []
             source.add_event_notification(

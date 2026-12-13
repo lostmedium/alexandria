@@ -114,12 +114,15 @@ Only object-created events start processing; non-PDF source keys are ignored.
 When a PDF is overwritten, events from older versions are skipped rather than
 processing them as the replacement.
 
-PDFs are split into parts of at most 50 pages using PyMuPDF, without expensive
+PDFs are split into parts of at most 25 pages using PyMuPDF, without expensive
 deduplication or recompression. Parts convert in parallel using pymupdf4llm's
 native text/table extraction, with ML layout analysis and OCR disabled. This
 fast path uses line-based table detection to retain text in shaded boxes; it
 can render such boxes as tables and can differ from ML layout extraction on
 complex page layouts.
+The Split worker uses 10 GB of memory for faster large-document splitting, and
+conversion concurrency is capped at 10 jobs to keep large uploads from
+overwhelming the processing workers.
 Each uploaded part can convert and chunk while the splitter prepares later
 parts; conversion does not wait for all part uploads.
 Markdown is split at headings, paragraphs,

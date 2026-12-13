@@ -507,8 +507,8 @@ class ProcessingTest(unittest.TestCase):
                         page.insert_text((x, y), value, fontsize=10)
             self.run_split(self.put_pdf("guide.pdf", pdf.tobytes()))
         parts = sorted(name for bucket, name in self.s3.objects if bucket == "parts")
-        self.assertEqual(len(parts), 2)
-        for key, expected_pages in zip(parts, (50, 1)):
+        self.assertEqual(len(parts), 3)
+        for key, expected_pages in zip(parts, (25, 25, 1)):
             with pymupdf.open(stream=self.s3.objects[("parts", key)]["body"]) as pdf:
                 self.assertEqual(pdf.page_count, expected_pages)
             with patch.object(
@@ -526,7 +526,7 @@ class ProcessingTest(unittest.TestCase):
         self.assertTrue(all(f"Searchable page {number + 1}" in text for number in range(51)))
         source = self.coordination.source_id("guide.pdf")
         generation = self.coordination.state(source)["generation"]
-        self.assertEqual(self.coordination.completed_parts(source, generation), 2)
+        self.assertEqual(self.coordination.completed_parts(source, generation), 3)
 
     def test_native_conversion_keeps_text_inside_shaded_boxes(self):
         with pymupdf.open() as pdf:
@@ -698,10 +698,22 @@ class ProcessingStackTest(unittest.TestCase):
                 })
         for handler in ("split_handler", "convert_handler", "chunk_handler"):
             template.has_resource_properties("AWS::Lambda::Function", {
-                "PackageType": "Image", "Timeout": 900, "MemorySize": 4096,
+                "PackageType": "Image", "Timeout": 900,
                 "ImageConfig": {"Command": [f"processing.{handler}"]},
                 "Environment": {"Variables": Match.object_like({"QUEUE_URL": Match.any_value()})},
             })
+        template.has_resource_properties("AWS::Lambda::Function", {
+            "ImageConfig": {"Command": ["processing.split_handler"]},
+            "MemorySize": 10240,
+        })
+        for handler in ("convert_handler", "chunk_handler"):
+            template.has_resource_properties("AWS::Lambda::Function", {
+                "ImageConfig": {"Command": [f"processing.{handler}"]},
+                "MemorySize": 4096,
+            })
+        template.has_resource_properties("AWS::Lambda::EventSourceMapping", {
+            "ScalingConfig": {"MaximumConcurrency": 10},
+        })
         template.has_resource_properties("AWS::IAM::Policy", {
             "PolicyDocument": {"Statement": Match.array_with([
                 Match.object_like({"Action": Match.array_with(["sqs:ChangeMessageVisibility"])}),
