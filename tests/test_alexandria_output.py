@@ -244,7 +244,8 @@ class OutputStackTest(unittest.TestCase):
         })
         template.has_resource_properties("AWS::Lambda::Function", {
             "Handler": "output.lambda_handler", "Timeout": 900,
-            "EphemeralStorage": {"Size": 10240},
+            "MemorySize": 512,
+            "EphemeralStorage": {"Size": 512},
         })
         template.has_resource_properties("AWS::SQS::Queue", {
             "VisibilityTimeout": 5400,

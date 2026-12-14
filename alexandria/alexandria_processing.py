@@ -8,6 +8,7 @@ from aws_cdk import (
     Stack,
     ArnFormat,
     aws_dynamodb as dynamodb,
+    aws_ecr_assets as ecr_assets,
     aws_iam as iam,
     aws_lambda as lambda_,
     aws_lambda_event_sources as event_sources,
@@ -105,9 +106,11 @@ class AlexandriaProcessingStack(Stack):
             )
             function = lambda_.DockerImageFunction(
                 self, f"{name}Function",
+                architecture=lambda_.Architecture.X86_64,
                 code=lambda_.DockerImageCode.from_image_asset(
                     str(Path(__file__).parent.parent),
                     file="processing/Dockerfile",
+                    platform=ecr_assets.Platform.LINUX_AMD64,
                     exclude=[
                         ".git", "cdk.out", "**/__pycache__", "tests", ".venv",
                         "alexandria", "download", "cleanup", "staging",
@@ -116,8 +119,8 @@ class AlexandriaProcessingStack(Stack):
                     cmd=[handler],
                 ),
                 timeout=Duration.minutes(15),
-                memory_size=10_240 if name == "Split" else 4096,
-                ephemeral_storage_size=Size.gibibytes(10),
+                memory_size=1024 if name == "Split" else 512,
+                ephemeral_storage_size=Size.gibibytes(1),
                 environment={
                     "DESTINATION_BUCKET": destination.bucket_name,
                     "SOURCE_BUCKET": bucket.bucket_name,

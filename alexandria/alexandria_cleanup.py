@@ -28,12 +28,14 @@ class AlexandriaCleanupStack(Stack):
             self, "CleanupFunction",
             function_name=cleanup_function_name,
             runtime=lambda_.Runtime.PYTHON_3_13,
+            architecture=lambda_.Architecture.ARM_64,
             handler="cleanup.lambda_handler",
             code=lambda_.Code.from_asset(
                 str(Path(__file__).parent.parent / "cleanup"),
                 exclude=["__pycache__", "*.pyc"],
             ),
             timeout=Duration.minutes(15),
+            memory_size=128,
             environment={
                 "PARTS_BUCKET": parts_bucket_name, "MARKDOWN_BUCKET": markdown_bucket_name,
                 "CHUNKS_BUCKET": chunks_bucket_name,

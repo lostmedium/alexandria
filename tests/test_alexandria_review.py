@@ -1030,8 +1030,15 @@ class ReviewStackTest(unittest.TestCase):
         template = Template.from_stack(stack)
         template.has_resource_properties("AWS::Lambda::Function", {
             "Handler": "transfer.transfer.batch_handler",
+            "MemorySize": 512,
+            "Architectures": ["arm64"],
             "Environment": {"Variables": Match.object_like({
                 "REVIEW_MODE": "1", "SOURCE_STAGING_BUCKET": "staging", "PDF_TABLE": "pdf",
                 "MAX_OUTPUT_TOKENS": "64000",
             })},
+        })
+        template.has_resource_properties("AWS::Lambda::Function", {
+            "Handler": "transfer.transfer.analyze_handler",
+            "MemorySize": 512,
+            "Architectures": ["arm64"],
         })

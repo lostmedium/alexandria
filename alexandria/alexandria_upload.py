@@ -50,7 +50,7 @@ class AlexandriaUploadStack(Stack):
                 exclude=["__pycache__", "*.pyc"],
             ),
             timeout=Duration.minutes(15),
-            memory_size=1024,
+            memory_size=512,
             reserved_concurrent_executions=1,
             dead_letter_queue=dead_letter,
             retry_attempts=2,

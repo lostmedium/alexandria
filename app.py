@@ -2,6 +2,7 @@
 import os
 
 import aws_cdk as cdk
+from aws_cdk import aws_lambda as lambda_
 
 from alexandria.alexandria_stack import AlexandriaStack
 from alexandria.alexandria_dynamodb import AlexandriaDynamodbStack
@@ -14,6 +15,7 @@ from alexandria.alexandria_transfer import AlexandriaTransferStack
 from alexandria.alexandria_review import AlexandriaReviewStack
 from alexandria.alexandria_output import AlexandriaOutputStack
 from alexandria.alexandria_upload import AlexandriaUploadStack
+
 
 app = cdk.App()
 
@@ -167,6 +169,13 @@ upload_stack = AlexandriaUploadStack(
     )
 )
 upload_stack.add_stack_dependency(pdf_table_stack)
+
+# CDK's singleton notification handlers are generic CfnResource constructs.
+for node in app.node.find_all():
+    if (isinstance(node, cdk.CfnResource)
+            and node.cfn_resource_type == "AWS::Lambda::Function"
+            and getattr(node, "package_type", None) != "Image"):
+        node.add_property_override("Architectures", ["arm64"])
 
 cdk.Tags.of(app).add('Alias','alexandria')
 cdk.Tags.of(app).add('Domain','lostmedium.com')

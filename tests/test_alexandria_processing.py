@@ -945,17 +945,19 @@ class ProcessingStackTest(unittest.TestCase):
         for handler in ("split_handler", "convert_handler", "chunk_handler"):
             template.has_resource_properties("AWS::Lambda::Function", {
                 "PackageType": "Image", "Timeout": 900,
+                "Architectures": ["x86_64"],
+                "EphemeralStorage": {"Size": 1024},
                 "ImageConfig": {"Command": [f"processing.{handler}"]},
                 "Environment": {"Variables": Match.object_like({"QUEUE_URL": Match.any_value()})},
             })
         template.has_resource_properties("AWS::Lambda::Function", {
             "ImageConfig": {"Command": ["processing.split_handler"]},
-            "MemorySize": 10240,
+            "MemorySize": 1024,
         })
         for handler in ("convert_handler", "chunk_handler"):
             template.has_resource_properties("AWS::Lambda::Function", {
                 "ImageConfig": {"Command": [f"processing.{handler}"]},
-                "MemorySize": 4096,
+                "MemorySize": 512,
             })
         template.has_resource_properties("AWS::Lambda::EventSourceMapping", {
             "ScalingConfig": {"MaximumConcurrency": 10},

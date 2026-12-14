@@ -29,7 +29,7 @@ class DownloadStackTest(unittest.TestCase):
             "Runtime": "python3.13",
             "Architectures": ["arm64"],
             "Timeout": 900,
-            "MemorySize": 1024,
+            "MemorySize": 512,
             "EphemeralStorage": {"Size": 1024},
             "ReservedConcurrentExecutions": 1,
             "Environment": {"Variables": Match.object_like({"TABLE_NAME": "pdf"})},

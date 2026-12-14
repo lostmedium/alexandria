@@ -133,6 +133,7 @@ class AlexandriaTransferStack(Stack):
             function = lambda_.Function(
                 self, f"{name}Function",
                 runtime=lambda_.Runtime.PYTHON_3_13,
+                architecture=lambda_.Architecture.ARM_64,
                 handler=handler.replace("transfer.", "transfer.transfer.") if review_mode else handler,
                 code=lambda_.Code.from_asset(
                     str(Path(__file__).parent.parent if review_mode
@@ -146,7 +147,7 @@ class AlexandriaTransferStack(Stack):
                     ),
                 ),
                 timeout=Duration.minutes(15),
-                memory_size=1024,
+                memory_size=512,
                 layers=[coordination_layer],
                 environment={
                     "STAGING_BUCKET": staging.bucket_name,

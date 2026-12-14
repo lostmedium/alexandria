@@ -37,13 +37,14 @@ class AlexandriaStagingStack(Stack):
         sync = lambda_.Function(
             self, "StagingSyncFunction",
             runtime=lambda_.Runtime.PYTHON_3_13,
+            architecture=lambda_.Architecture.ARM_64,
             handler="staging.lambda_handler",
             code=lambda_.Code.from_asset(
                 str(Path(__file__).parent.parent / "staging"),
                 exclude=["__pycache__", "*.pyc"],
             ),
             timeout=Duration.minutes(15),
-            memory_size=1024,
+            memory_size=512,
             layers=[coordination_layer],
             environment={
                 "CHUNKS_BUCKET": chunks.bucket_name, "STAGING_BUCKET": staging.bucket_name,

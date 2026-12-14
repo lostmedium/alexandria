@@ -75,7 +75,7 @@ class AlexandriaDownloadStack(Stack):
             layers=[coordination_layer],
             log_group=log_group,
             timeout=Duration.minutes(15),
-            memory_size=1024,
+            memory_size=512,
             ephemeral_storage_size=Size.gibibytes(1),
             reserved_concurrent_executions=1,
             environment={

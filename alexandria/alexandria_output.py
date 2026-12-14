@@ -56,14 +56,15 @@ class AlexandriaOutputStack(Stack):
         assemble = lambda_.Function(
             self, "OutputFunction",
             runtime=lambda_.Runtime.PYTHON_3_13,
+            architecture=lambda_.Architecture.ARM_64,
             handler="output.lambda_handler",
             code=lambda_.Code.from_asset(
                 str(Path(__file__).parent.parent / "output"),
                 exclude=["__pycache__", "*.pyc"],
             ),
             timeout=Duration.minutes(15),
-            memory_size=1024,
-            ephemeral_storage_size=Size.gibibytes(10),
+            memory_size=512,
+            ephemeral_storage_size=Size.mebibytes(512),
             layers=[coordination_layer],
             environment={
                 "ANALYZED_BUCKET": analyzed.bucket_name,
