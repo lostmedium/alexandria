@@ -57,6 +57,7 @@ class AlexandriaTransferStack(Stack):
             encryption=s3.BucketEncryption.S3_MANAGED,
             enforce_ssl=True,
             removal_policy=RemovalPolicy.RETAIN,
+            lifecycle_rules=[s3.LifecycleRule(expiration=Duration.days(60))],
         )
         tracking = dynamodb.Table(
             self, "Tracking",

@@ -16,6 +16,7 @@ import boto3
 import pymupdf
 from aws_cdk import App
 from aws_cdk.assertions import Match, Template
+from botocore.exceptions import ClientError
 
 from test_alexandria_support import FakeCoordination, FakeS3
 from alexandria.alexandria_coordination import AlexandriaCoordinationStack
@@ -46,6 +47,40 @@ def event(bucket, key, **obj):
 
 
 class ProcessingTest(unittest.TestCase):
+    def test_queue_handler_logs_resources_and_preserves_deferred_messages(self):
+        context = Mock(aws_request_id="request-2", memory_limit_in_mb=4096)
+        handler = Mock(side_effect=processing.ProcessingPending("not ready"))
+        handler.__name__ = "chunk_handler"
+        message = {"messageId": "pending", "receiptHandle": "receipt"}
+        with patch.object(processing, "sqs") as sqs, \
+             self.assertLogs(processing.logger, "INFO") as logs:
+            result = processing.queue_handler(handler)({"Records": [message]}, context)
+        self.assertEqual(result, {"batchItemFailures": [{"itemIdentifier": "pending"}]})
+        handler.assert_called_once_with({"Records": [message]}, context)
+        sqs.change_message_visibility.assert_called_once_with(
+            QueueUrl="queue-url", ReceiptHandle="receipt", VisibilityTimeout=30,
+        )
+        self.assertIn("ProcessingUsage stage=chunk request_id=request-2", "\n".join(logs.output))
+
+    def test_resource_usage_samples_temporary_storage_and_logs_on_failure(self):
+        context = Mock(aws_request_id="request-1", memory_limit_in_mb=4096)
+        stopped = Mock()
+        stopped.wait.side_effect = [False, True]
+        with patch.object(processing, "Event", return_value=stopped), \
+             patch.object(processing.shutil, "disk_usage", side_effect=[
+                 Mock(used=1024 ** 2), Mock(used=8 * 1024 ** 2), Mock(used=2 * 1024 ** 2),
+             ]), \
+             patch.object(processing.resource, "getrusage", return_value=Mock(ru_maxrss=2048)), \
+             self.assertLogs(processing.logger, "INFO") as logs:
+            with self.assertRaisesRegex(RuntimeError, "processing failed"):
+                with processing.resource_usage("convert", context):
+                    raise RuntimeError("processing failed")
+        logged = "\n".join(logs.output)
+        self.assertIn("ProcessingUsage stage=convert request_id=request-1", logged)
+        self.assertIn("memory_limit_mb=4096 process_peak_memory_mb=2.0", logged)
+        self.assertIn("tmp_peak_used_mb=8.0", logged)
+        stopped.set.assert_called_once()
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -60,6 +95,7 @@ class ProcessingTest(unittest.TestCase):
             self.addCleanup(change.stop)
         env = patch.dict(os.environ, {
             "SOURCE_BUCKET": "downloads", "QUEUE_URL": "queue-url", "CHUNKS_BUCKET": "chunks",
+            "CONVERSION_CACHE_BUCKET": "conversion-cache",
         })
         env.start()
         self.addCleanup(env.stop)
@@ -125,7 +161,8 @@ class ProcessingTest(unittest.TestCase):
 
         original_part = self.s3.objects[("parts", parts[0])]
         self.s3.put_object(
-            "parts", parts[0], original_part["body"], "application/pdf", original_part["metadata"],
+            "parts", parts[0], original_part["body"] + b"\n",
+            "application/pdf", original_part["metadata"],
         )
         self.run_convert(parts[0], "# Title\n\nnew\n")
         self.run_chunk(markdown[0])
@@ -292,7 +329,8 @@ class ProcessingTest(unittest.TestCase):
         source = self.coordination.source_id("guide.pdf")
         old_generation = self.coordination.state(source)["generation"]
         item = self.s3.objects[("parts", old_part)]
-        self.s3.put_object("parts", old_part, item["body"], "application/pdf", item["metadata"])
+        self.s3.put_object("parts", old_part, item["body"] + b"\n",
+                           "application/pdf", item["metadata"])
 
         def retry_split(*args, **kwargs):
             self.run_split(source_event)
@@ -464,6 +502,146 @@ class ProcessingTest(unittest.TestCase):
         extract.assert_not_called()
         self.assertEqual(result, {"batchItemFailures": []})
         self.assertEqual(self.s3.objects[("markdown", part[:-4] + ".md")]["version"], before)
+
+    def test_update_reuses_unchanged_part_with_current_provenance(self):
+        with pymupdf.open() as pdf:
+            pdf.new_page().insert_text((72, 72), "Unchanged first page")
+            pdf.new_page().insert_text((72, 72), "Second page")
+            original = pdf.tobytes()
+            pdf[1].insert_text((72, 100), "New material")
+            updated = pdf.tobytes()
+        with patch.object(processing, "PAGE_LIMIT", 1):
+            self.run_split(self.put_pdf("guide.pdf", original))
+            old_parts = sorted(key for bucket, key in self.s3.objects if bucket == "parts")
+            original_bytes = self.s3.objects[("parts", old_parts[0])]["body"]
+            self.run_convert(old_parts[0], "# First\n")
+            self.run_convert(old_parts[1], "# Second\n")
+            self.run_split(self.put_pdf("guide.pdf", updated))
+        parts = sorted(key for bucket, key in self.s3.objects if bucket == "parts")
+        self.assertEqual(self.s3.objects[("parts", parts[0])]["body"], original_bytes)
+        with patch.object(processing.pymupdf4llm, "to_markdown", return_value="# Updated\n") as extract, \
+             patch.dict(os.environ, {"DESTINATION_BUCKET": "markdown"}), \
+             self.assertLogs(processing.logger, "INFO") as logs:
+            for part in parts:
+                processing.convert_handler(self.object_event("parts", part), None)
+        extract.assert_called_once()
+        self.assertIn("ConversionCacheHit", "\n".join(logs.output))
+        markdown = self.s3.objects[("markdown", parts[0][:-4] + ".md")]
+        current = self.s3.objects[("parts", parts[0])]
+        self.assertEqual(markdown["body"], b"# First\n")
+        self.assertEqual(markdown["metadata"], {
+            **current["metadata"], "part-version": current["version"],
+        })
+        for part in parts:
+            self.run_chunk(part[:-4] + ".md")
+        source = self.coordination.source_id("guide.pdf")
+        generation = self.coordination.state(source)["generation"]
+        self.assertEqual(self.coordination.completed_parts(source, generation), 2)
+        chunk_key, chunk = next((key, item) for (bucket, key), item in self.s3.objects.items()
+                                if bucket == "chunks" and "-chunk-" in key
+                                and "__part-000001-" in key)
+        self.assertTrue(chunk_key.startswith(parts[0][:-4] + "-chunk-"))
+        self.assertIn(b"> Source: guide.pdf\n> Part: 000001\n", chunk["body"])
+
+    def test_conversion_cache_invalidates_for_options_or_library_versions(self):
+        with pymupdf.open() as pdf:
+            pdf.new_page()
+            self.run_split(self.put_pdf("guide.pdf", pdf.tobytes()))
+        part = next(key for bucket, key in self.s3.objects if bucket == "parts")
+        self.run_convert(part, "# Original\n")
+        for attribute, value in (
+            ("CONVERSION_OPTIONS", {**processing.CONVERSION_OPTIONS, "table_strategy": "text"}),
+            ("CONVERTER_VERSIONS", {**processing.CONVERTER_VERSIONS, "pymupdf": "new-version"}),
+        ):
+            with self.subTest(attribute=attribute):
+                item = self.s3.objects[("parts", part)]
+                self.s3.put_object("parts", part, item["body"], "application/pdf", item["metadata"])
+                with patch.object(processing, attribute, value), \
+                     patch.object(processing.pymupdf4llm, "to_markdown",
+                                  return_value="# Changed\n") as extract, \
+                     patch.dict(os.environ, {"DESTINATION_BUCKET": "markdown"}):
+                    processing.convert_handler(self.object_event("parts", part), None)
+                extract.assert_called_once()
+                self.assertEqual(self.s3.objects[("markdown", part[:-4] + ".md")]["body"],
+                                 b"# Changed\n")
+
+    def test_invalid_conversion_cache_is_logged_and_regenerated(self):
+        with pymupdf.open() as pdf:
+            pdf.new_page()
+            self.run_split(self.put_pdf("guide.pdf", pdf.tobytes()))
+        part = next(key for bucket, key in self.s3.objects if bucket == "parts")
+        self.run_convert(part, "# Original\n")
+        cache_key = next(key for bucket, key in self.s3.objects if bucket == "conversion-cache")
+        for raw, digest in (
+            (b"corrupt", "0" * 64),
+            (b"\xff", hashlib.sha256(b"\xff").hexdigest()),
+            (b"\n", hashlib.sha256(b"\n").hexdigest()),
+        ):
+            with self.subTest(raw=raw):
+                self.s3.put_object("conversion-cache", cache_key, raw, "text/markdown",
+                                   {"sha256": digest})
+                item = self.s3.objects[("parts", part)]
+                self.s3.put_object("parts", part, item["body"], "application/pdf", item["metadata"])
+                with self.assertLogs(processing.logger, "WARNING") as logs:
+                    self.run_convert(part, "# Regenerated\n")
+                self.assertIn("ConversionCacheInvalid", "\n".join(logs.output))
+                self.assertEqual(self.s3.objects[("markdown", part[:-4] + ".md")]["body"],
+                                 b"# Regenerated\n")
+
+    def test_empty_conversion_is_not_cached_or_published(self):
+        with pymupdf.open() as pdf:
+            pdf.new_page()
+            self.run_split(self.put_pdf("guide.pdf", pdf.tobytes()))
+        part = next(key for bucket, key in self.s3.objects if bucket == "parts")
+        with self.assertRaisesRegex(ValueError, "No Markdown extracted"):
+            self.run_convert(part, "")
+        self.assertFalse(any(bucket in ("conversion-cache", "markdown")
+                             for bucket, _ in self.s3.objects))
+
+    def test_conversion_cache_access_errors_do_not_publish_markdown(self):
+        with pymupdf.open() as pdf:
+            pdf.new_page()
+            self.run_split(self.put_pdf("guide.pdf", pdf.tobytes()))
+        part = next(key for bucket, key in self.s3.objects if bucket == "parts")
+        for operation in ("get_object", "put_object"):
+            with self.subTest(operation=operation):
+                original = getattr(self.s3, operation)
+
+                def denied(**args):
+                    if args["Bucket"] == "conversion-cache":
+                        raise ClientError(
+                            {"Error": {"Code": "AccessDenied", "Message": "cache denied"}},
+                            operation,
+                        )
+                    return original(**args)
+
+                with patch.object(self.s3, operation, side_effect=denied):
+                    with self.assertRaises(ClientError):
+                        self.run_convert(part, "# Valid\n")
+                self.assertNotIn(("markdown", part[:-4] + ".md"), self.s3.objects)
+
+    def test_superseded_cache_hit_does_not_publish_old_generation(self):
+        with pymupdf.open() as pdf:
+            pdf.new_page()
+            data = pdf.tobytes()
+        self.run_split(self.put_pdf("guide.pdf", data))
+        part = next(key for bucket, key in self.s3.objects if bucket == "parts")
+        self.run_convert(part, "# Cached\n")
+        item = self.s3.objects[("parts", part)]
+        self.s3.put_object("parts", part, item["body"], "application/pdf", item["metadata"])
+        read = processing.read_conversion_cache
+
+        def replace(cache_key):
+            cached = read(cache_key)
+            self.run_split(self.put_pdf("guide.pdf", data + b"\n"))
+            return cached
+
+        with patch.object(processing, "read_conversion_cache", side_effect=replace), \
+             patch.object(processing.pymupdf4llm, "to_markdown") as extract, \
+             patch.dict(os.environ, {"DESTINATION_BUCKET": "markdown"}):
+            processing.convert_handler(self.object_event("parts", part), None)
+        extract.assert_not_called()
+        self.assertNotIn(("markdown", part[:-4] + ".md"), self.s3.objects)
 
     def test_busy_duplicate_and_not_ready_parts_retry_after_thirty_seconds(self):
         with pymupdf.open() as pdf:
@@ -731,12 +909,39 @@ class ProcessingStackTest(unittest.TestCase):
             "RedrivePolicy": Match.object_like({"maxReceiveCount": 100}),
         })
         for stack_template in (download_template, template):
-            for resource in stack_template.find_resources("AWS::S3::Bucket").values():
+            for logical_id, resource in stack_template.find_resources("AWS::S3::Bucket").items():
                 props = resource["Properties"]
                 self.assertEqual(props["VersioningConfiguration"], {"Status": "Enabled"})
                 self.assertEqual(props["LifecycleConfiguration"]["Rules"][0], {
                     "Status": "Enabled", "NoncurrentVersionExpiration": {"NoncurrentDays": 7},
+                    **({"ExpirationInDays": 365 if logical_id.startswith("ConversionCache") else 60}
+                       if stack_template is template else {}),
                 })
+        template.has_resource_properties("AWS::Lambda::Function", {
+            "ImageConfig": {"Command": ["processing.convert_handler"]},
+            "Environment": {"Variables": Match.object_like({
+                "CONVERSION_CACHE_BUCKET": Match.any_value(),
+            })},
+        })
+        convert_function = next(
+            resource for resource in template.find_resources("AWS::Lambda::Function").values()
+            if resource["Properties"].get("ImageConfig", {}).get("Command")
+            == ["processing.convert_handler"]
+        )
+        convert_role = convert_function["Properties"]["Role"]["Fn::GetAtt"][0]
+        cache_id = next(logical_id for logical_id in template.find_resources("AWS::S3::Bucket")
+                        if logical_id.startswith("ConversionCache"))
+        convert_policy = next(
+            resource["Properties"]["PolicyDocument"]
+            for resource in template.find_resources("AWS::IAM::Policy").values()
+            if resource["Properties"]["Roles"] == [{"Ref": convert_role}]
+        )
+        for action in ("s3:GetObject*", "s3:PutObject"):
+            self.assertTrue(any(
+                action in statement.get("Action", [])
+                and cache_id in json.dumps(statement.get("Resource", ""))
+                for statement in convert_policy["Statement"]
+            ))
         for handler in ("split_handler", "convert_handler", "chunk_handler"):
             template.has_resource_properties("AWS::Lambda::Function", {
                 "PackageType": "Image", "Timeout": 900,

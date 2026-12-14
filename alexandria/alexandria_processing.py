@@ -34,7 +34,10 @@ class AlexandriaProcessingStack(Stack):
             enforce_ssl=True,
             removal_policy=RemovalPolicy.RETAIN,
             versioned=True,
-            lifecycle_rules=[s3.LifecycleRule(noncurrent_version_expiration=Duration.days(7))],
+            lifecycle_rules=[s3.LifecycleRule(
+                expiration=Duration.days(60),
+                noncurrent_version_expiration=Duration.days(7),
+            )],
         )
         markdown = s3.Bucket(
             self, "Markdown",
@@ -43,7 +46,10 @@ class AlexandriaProcessingStack(Stack):
             enforce_ssl=True,
             removal_policy=RemovalPolicy.RETAIN,
             versioned=True,
-            lifecycle_rules=[s3.LifecycleRule(noncurrent_version_expiration=Duration.days(7))],
+            lifecycle_rules=[s3.LifecycleRule(
+                expiration=Duration.days(60),
+                noncurrent_version_expiration=Duration.days(7),
+            )],
         )
         chunks = s3.Bucket(
             self, "Chunks",
@@ -52,11 +58,26 @@ class AlexandriaProcessingStack(Stack):
             enforce_ssl=True,
             removal_policy=RemovalPolicy.RETAIN,
             versioned=True,
-            lifecycle_rules=[s3.LifecycleRule(noncurrent_version_expiration=Duration.days(7))],
+            lifecycle_rules=[s3.LifecycleRule(
+                expiration=Duration.days(60),
+                noncurrent_version_expiration=Duration.days(7),
+            )],
         )
         self.parts_bucket_name = parts.bucket_name
         self.markdown_bucket_name = markdown.bucket_name
         self.chunks_bucket_name = chunks.bucket_name
+        conversion_cache = s3.Bucket(
+            self, "ConversionCache",
+            block_public_access=s3.BlockPublicAccess.BLOCK_ALL,
+            encryption=s3.BucketEncryption.S3_MANAGED,
+            enforce_ssl=True,
+            removal_policy=RemovalPolicy.RETAIN,
+            versioned=True,
+            lifecycle_rules=[s3.LifecycleRule(
+                expiration=Duration.days(365),
+                noncurrent_version_expiration=Duration.days(7),
+            )],
+        )
 
         for name, source, destination, handler, suffix in [
             ("Split", bucket, parts, "processing.split_handler", None),
@@ -123,6 +144,9 @@ class AlexandriaProcessingStack(Stack):
                 ))
             if name == "Convert":
                 markdown.grant_read(function)
+                conversion_cache.grant_read(function)
+                conversion_cache.grant_put(function)
+                function.add_environment("CONVERSION_CACHE_BUCKET", conversion_cache.bucket_name)
             if name == "Chunk":
                 chunks.grant_read(function)
                 chunks.grant_delete(function)
@@ -140,3 +164,4 @@ class AlexandriaProcessingStack(Stack):
         CfnOutput(self, "PartsBucketName", value=parts.bucket_name)
         CfnOutput(self, "MarkdownBucketName", value=markdown.bucket_name)
         CfnOutput(self, "ChunkBucketName", value=chunks.bucket_name)
+        CfnOutput(self, "ConversionCacheBucketName", value=conversion_cache.bucket_name)

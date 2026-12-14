@@ -506,6 +506,44 @@ def validate_markdown(text, *, require_heading=True):
         raise InvalidModelResponse(f"Model output does not start with a topic heading: {first[:80]!r}")
 
 
+def reasoning_config():
+    return (
+        {"type": "enabled", "maxReasoningEffort": "medium"}
+        if review_stage else {"type": "disabled"}
+    )
+
+
+def source_id_for_chunk(chunk):
+    source_prefix = chunk["key"].split("__revision-", 1)[0]
+    return hashlib.sha256(source_prefix.encode("utf-8")).hexdigest()[:16]
+
+
+def log_bedrock_usage(
+    response, *, operation, source_id, service_tier, max_output_tokens, attempt=None,
+):
+    usage = response.get("usage") if isinstance(response, dict) else None
+    stage = "review" if review_stage else "analysis"
+    if not isinstance(usage, dict):
+        logger.warning(
+            "BedrockUsageMissing stage=%s operation=%s source_id=%s model_id=%s "
+            "service_tier=%s",
+            stage, operation, source_id or "unknown", os.environ["MODEL_ID"], service_tier,
+        )
+        return
+    reasoning = reasoning_config()
+    logger.info(
+        "BedrockUsage stage=%s operation=%s source_id=%s model_id=%s service_tier=%s "
+        "reasoning_effort=%s max_output_tokens=%s input_tokens=%s output_tokens=%s "
+        "total_tokens=%s stop_reason=%s attempt=%s usage_json=%s",
+        stage, operation, source_id or "unknown", os.environ["MODEL_ID"], service_tier,
+        reasoning.get("maxReasoningEffort", reasoning.get("type", "unknown")),
+        max_output_tokens, usage.get("inputTokens", "unknown"),
+        usage.get("outputTokens", "unknown"), usage.get("totalTokens", "unknown"),
+        response.get("stopReason", "unknown"), attempt if attempt is not None else "n/a",
+        json.dumps(usage, sort_keys=True, separators=(",", ":")),
+    )
+
+
 def model_input(text):
     instruction = (
         f"{text}\n\nReview this fragment and use the required response markers."
@@ -516,10 +554,7 @@ def model_input(text):
         "system": [{"text": SYSTEM_PROMPT}],
         "messages": [{"role": "user", "content": [{"text": instruction}]}],
         "inferenceConfig": {"maxTokens": int(os.environ["MAX_OUTPUT_TOKENS"])},
-        "additionalModelRequestFields": {"reasoningConfig": (
-            {"type": "enabled", "maxReasoningEffort": "medium"}
-            if review_stage else {"type": "disabled"}
-        )},
+        "additionalModelRequestFields": {"reasoningConfig": reasoning_config()},
     }
 
 
@@ -538,16 +573,22 @@ def parse_response(response):
     return output
 
 
-def invoke_model(text):
+def invoke_model(text, *, source_id=None):
+    request = model_input(text)
     try:
-        return bedrock.converse(
+        response = bedrock.converse(
             modelId=os.environ["MODEL_ID"], serviceTier={"type": "flex"},
-            **model_input(text),
+            **request,
         )
     except ClientError as error:
         if error.response["Error"]["Code"] in RETRYABLE_ERRORS:
             raise RetryLater(str(error)) from error
         raise
+    log_bedrock_usage(
+        response, operation="primary", source_id=source_id or "unknown",
+        service_tier="flex", max_output_tokens=request["inferenceConfig"]["maxTokens"],
+    )
+    return response
 
 
 def read_chunk(chunk):
@@ -573,7 +614,7 @@ def read_chunk(chunk):
     return raw, text, provenance
 
 
-def check_review_issues(markdown, issues):
+def check_review_issues(markdown, issues, *, source_id=None):
     if not issues:
         return [], []
     def check(pending, *, split=True):
@@ -592,6 +633,12 @@ def check_review_issues(markdown, issues):
                 if error.response["Error"]["Code"] in RETRYABLE_ERRORS:
                     raise RetryLater(str(error)) from error
                 raise
+            log_bedrock_usage(
+                response, operation="issue_check", source_id=source_id or "unknown",
+                service_tier="flex",
+                max_output_tokens=request["inferenceConfig"]["maxTokens"],
+                attempt=attempt + 1,
+            )
             nonverbatim = []
             try:
                 kept, resolved = review_stage.parse_issue_check(
@@ -673,7 +720,9 @@ def save_review_result(
 ):
     output = validate_review_result(chunk, raw, result)
     if checked_issues is None:
-        issues, resolved = check_review_issues(output, result["issues"])
+        issues, resolved = check_review_issues(
+            output, result["issues"], source_id=source_id_for_chunk(chunk),
+        )
     else:
         issues, resolved = checked_issues
         validate_cached_issues(output, issues, resolved)
@@ -752,7 +801,8 @@ def save_output(
         ContentType="text/markdown; charset=utf-8",
         Metadata=metadata,
     )
-    logger.info("Analyzed %s ratio=%.2f usage=%s", chunk["key"], ratio, response.get("usage", {}))
+    logger.info("Analyzed %s ratio=%.2f usage=%s",
+                chunk["key"], ratio, response.get("usage", {}))
 
 
 def save_cached_result(chunk, raw, provenance, cached):
@@ -850,6 +900,10 @@ def split_review(chunk, draft, *, force_split=False):
             force_split = False
             retry_unsplittable = True
         elif not cached.get("split"):
+            logger.info(
+                "ModelCacheHit stage=review operation=split_repair source_id=%s",
+                source_id_for_chunk(chunk),
+            )
             return cached
         else:
             force_split = True
@@ -881,14 +935,19 @@ def split_review(chunk, draft, *, force_split=False):
         "belonging to other draft parts."
     )
     try:
+        request = model_input(text)
         response = bedrock.converse(
             modelId=os.environ["MODEL_ID"], serviceTier={"type": "flex"},
-            **model_input(text),
+            **request,
         )
     except ClientError as error:
         if error.response["Error"]["Code"] in RETRYABLE_ERRORS:
             raise RetryLater(str(error)) from error
         raise
+    log_bedrock_usage(
+        response, operation="split_repair", source_id=source_id_for_chunk(chunk),
+        service_tier="flex", max_output_tokens=request["inferenceConfig"]["maxTokens"],
+    )
     if response.get("stopReason") == "max_tokens":
         if retry_unsplittable:
             raise InvalidModelResponse(f"Unsplittable review was truncated: {chunk['key']}")
@@ -951,8 +1010,11 @@ def analyze(message):
                         logger.warning("Ignoring invalid model cache for %s: %s",
                                        chunk["key"], error)
                     else:
-                        logger.info("ModelCacheHit stage=%s key=%s",
-                                    "review" if review_stage else "analysis", chunk["key"])
+                        logger.info(
+                            "ModelCacheHit stage=%s source_id=%s key=%s",
+                            "review" if review_stage else "analysis",
+                            source_id_for_chunk(chunk), chunk["key"],
+                        )
                         complete(message)
                         return
             if review_stage and chunk.get("content_filtered"):
@@ -1007,7 +1069,8 @@ def analyze(message):
                 complete(message)
                 return
             response = (
-                {} if not review_stage and message.get("content_filter_retry") else invoke_model(text)
+                {} if not review_stage and message.get("content_filter_retry") else
+                invoke_model(text, source_id=source_id_for_chunk(chunk))
             )
             if not review_stage and (
                 message.get("content_filter_retry")
@@ -1117,6 +1180,12 @@ def analyze_batch(message):
                         raise ValueError(f"Unexpected or duplicate batch record: {record_id}")
                     seen.add(record_id)
                     chunk = expected[record_id]
+                    if "modelOutput" in record:
+                        log_bedrock_usage(
+                            record["modelOutput"], operation="primary",
+                            source_id=source_id_for_chunk(chunk), service_tier="batch",
+                            max_output_tokens=int(os.environ["MAX_OUTPUT_TOKENS"]),
+                        )
                     if "error" in record:
                         logger.error("BatchRecordFailed key=%s error=%s", chunk["key"], record["error"])
                         failed.append(chunk)

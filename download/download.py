@@ -1,3 +1,4 @@
+import hashlib
 import json
 import logging
 import os
@@ -80,6 +81,22 @@ def download_pdf(url, path):
         response.release_conn()
 
 
+def stored_pdf_hash(bucket, key, head):
+    digest = head.get("Metadata", {}).get("sha256")
+    if digest:
+        return digest
+    body = s3.get_object(
+        Bucket=bucket, Key=key, VersionId=head.get("VersionId", "null"),
+    )["Body"]
+    try:
+        digest = hashlib.sha256()
+        while data := body.read(1024 * 1024):
+            digest.update(data)
+        return digest.hexdigest()
+    finally:
+        body.close()
+
+
 def process_item(table, bucket, item):
     date = newest_rss_date(item["rss"])
     if date == item.get("lastupdate"):
@@ -90,40 +107,48 @@ def process_item(table, bucket, item):
     source = coordination.source_id(key)
     with coordination.locked(source):
         try:
-            previous_version = s3.head_object(Bucket=bucket, Key=key).get("VersionId", "null")
+            head = s3.head_object(Bucket=bucket, Key=key)
         except ClientError as error:
             if error.response["Error"]["Code"] not in ("404", "NoSuchKey", "NotFound"):
                 raise
-            previous_version = ""
-        coordination.put_state(
-            source, status="blocked", version=previous_version, source_key=key,
-        )
-        result = lambda_client.invoke(
-            FunctionName=os.environ["CLEANUP_FUNCTION_NAME"],
-            InvocationType="RequestResponse",
-            Payload=json.dumps({"key": key}).encode("utf-8"),
-        )
-        try:
-            payload = result["Payload"].read()
-        finally:
-            result["Payload"].close()
-        if result.get("FunctionError"):
-            raise RuntimeError(f"Cleanup failed for {key}: {payload.decode('utf-8')}")
-
+            head = None
+        previous_version = head.get("VersionId", "null") if head else ""
         with tempfile.TemporaryDirectory(dir=WORK_DIR) as directory:
             path = Path(directory) / "download.pdf"
             download_pdf(item["link"], path)
-            s3.upload_file(
-                str(path), bucket, key,
-                ExtraArgs={"ContentType": "application/pdf"},
-            )
+            with path.open("rb") as file:
+                digest = hashlib.file_digest(file, "sha256").hexdigest()
+            state = coordination.state(source)
+            blocked = state and state.get("status") == "blocked" \
+                and state.get("version") == previous_version
+            if head and not blocked and stored_pdf_hash(bucket, key, head) == digest:
+                logger.info("PdfContentUnchanged key=%s sha256=%s", key, digest)
+            else:
+                coordination.put_state(
+                    source, status="blocked", version=previous_version, source_key=key,
+                )
+                result = lambda_client.invoke(
+                    FunctionName=os.environ["CLEANUP_FUNCTION_NAME"],
+                    InvocationType="RequestResponse",
+                    Payload=json.dumps({"key": key}).encode("utf-8"),
+                )
+                try:
+                    payload = result["Payload"].read()
+                finally:
+                    result["Payload"].close()
+                if result.get("FunctionError"):
+                    raise RuntimeError(f"Cleanup failed for {key}: {payload.decode('utf-8')}")
+                s3.upload_file(
+                    str(path), bucket, key,
+                    ExtraArgs={"ContentType": "application/pdf", "Metadata": {"sha256": digest}},
+                )
         table.update_item(
             Key={"pk": item["pk"], "sk": item["sk"]},
             UpdateExpression="SET lastupdate = :date",
             ConditionExpression="attribute_exists(pk) AND attribute_exists(sk)",
             ExpressionAttributeValues={":date": date},
         )
-    logger.info("Downloaded %s", item["sk"])
+    logger.info("Checked %s", item["sk"])
 
 
 def lambda_handler(event, context):

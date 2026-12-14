@@ -5,16 +5,18 @@ import logging
 import os
 import re
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import unquote_plus
 
 import boto3
 import coordination
+from botocore.config import Config
 
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
-s3 = boto3.client("s3")
+s3 = boto3.client("s3", config=Config(max_pool_connections=16))
 PROVENANCE = re.compile(r"> (?:Source|Part|Document|Section): .*|> Chunk \d+ of \d+")
 NO_CONTENT = "> **Technical Content:** None in this section."
 
@@ -168,6 +170,20 @@ def mark_reviews(text, issues, number):
     return "".join(result), number
 
 
+def read_reviewed_chunk(chunk):
+    bucket = os.environ["REVIEWED_BUCKET"]
+    body = s3.get_object(
+        Bucket=bucket, Key=chunk["key"], VersionId=chunk["version_id"],
+    )["Body"]
+    try:
+        raw = body.read()
+    finally:
+        body.close()
+    if hashlib.sha256(raw).hexdigest() != chunk["sha256"]:
+        raise ValueError(f"Reviewed chunk does not match manifest hash: {chunk['key']}")
+    return content(raw), review_issues(bucket, chunk)
+
+
 def assemble(key, version=None):
     reviewed_bucket = os.environ["REVIEWED_BUCKET"]
     current = s3.head_object(Bucket=reviewed_bucket, Key=key).get("VersionId")
@@ -205,30 +221,22 @@ def assemble(key, version=None):
             raise ValueError(f"Invalid chapter title in {key}")
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "assembled.md"
-            with path.open("wb") as target:
+            with path.open("wb") as target, ThreadPoolExecutor(max_workers=16) as executor:
                 target.write(f"## {title}\n".encode("utf-8"))
                 written = True
                 review_number = 0
-                for chunk in chunks:
-                    body = s3.get_object(
-                        Bucket=reviewed_bucket, Key=chunk["key"], VersionId=chunk["version_id"],
-                    )["Body"]
-                    try:
-                        raw = body.read()
-                    finally:
-                        body.close()
-                    if hashlib.sha256(raw).hexdigest() != chunk["sha256"]:
-                        raise ValueError(f"Reviewed chunk does not match manifest hash: {chunk['key']}")
-                    part = content(raw)
-                    issues = review_issues(reviewed_bucket, chunk)
-                    part, review_number = mark_reviews(part, issues, review_number)
-                    if part:
-                        if written:
-                            target.write(b"\n")
-                        target.write(part.encode("utf-8"))
-                        if not part.endswith("\n"):
-                            target.write(b"\n")
-                        written = True
+                for offset in range(0, len(chunks), 16):
+                    for part, issues in executor.map(
+                        read_reviewed_chunk, chunks[offset:offset + 16],
+                    ):
+                        part, review_number = mark_reviews(part, issues, review_number)
+                        if part:
+                            if written:
+                                target.write(b"\n")
+                            target.write(part.encode("utf-8"))
+                            if not part.endswith("\n"):
+                                target.write(b"\n")
+                            written = True
             output_key = source_key + ".md"
             s3.upload_file(
                 str(path), os.environ["OUTPUT_BUCKET"], output_key,

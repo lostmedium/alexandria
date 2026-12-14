@@ -84,18 +84,27 @@ For example, add the IAM user guide with these string attributes:
 ```
 
 Each `rss` must be an RSS 2.0 feed with dated items. The downloader compares
-the latest `pubDate` with `lastupdate`. If they differ, it deletes the current
-parts, Markdown and chunks for that source key, downloads the PDF at `link`,
-and uploads it under `fname`. It updates `lastupdate` only after the upload
-succeeds. The downloader can also be invoked manually with an empty event
+the latest `pubDate` with `lastupdate`. If they differ, it downloads and validates
+the PDF at `link`, then compares its SHA-256 with the stored PDF. Identical bytes
+log `PdfContentUnchanged` and update `lastupdate` without cleanup, upload or new
+processing events. New uploads store the hash in S3 metadata; older or manually
+uploaded PDFs without that metadata are hashed by reading their exact stored
+version. A version blocked by a failed replacement is rebuilt even if identical,
+because its intermediates may already have been removed.
+For changed PDFs, it deletes the current parts, Markdown and chunks for that
+source key and uploads under `fname`. It updates `lastupdate` only after the
+upload succeeds or unchanged content is confirmed.
+The downloader can also be invoked manually with an empty event
 (`{}`).
 
 Each record must also have a nonempty string `topic`, used to group the PDF's
 `name` in the papyrus README. Add `topic` to existing records before enabling
 uploads; missing or invalid topics fail the upload instead of omitting records.
 
-If cleanup or download fails, the date is not updated, but deleted outputs are
-not automatically restored. Failed records are logged and cause the invocation
+If downloading, validation or comparison fails, existing intermediates remain
+untouched and the date is not updated. If cleanup or upload fails, the date is
+not updated, but deleted intermediates are not automatically restored.
+Failed records are logged and cause the invocation
 to fail; successful records are skipped on retry. Temporary files are cleaned
 after each invocation and before the next one after an interruption. The ARM64
 function uses the Lambda runtime's `urllib3` and boto3, not a requests layer.
@@ -120,6 +129,21 @@ temporary part before uploading it and saves the part with compression. Searchab
 text and vector elements are retained, but image content is not extracted.
 Parts convert in parallel using pymupdf4llm's native text/table extraction, with
 ML layout analysis and OCR disabled.
+Validated conversions are cached for up to 365 days in a separate private,
+versioned conversion-cache bucket, outside intermediate cleanup and 60-day
+expiry. Cache identity includes the exact PDF-part bytes, PyMuPDF and
+pymupdf4llm versions, extraction options, layout mode and a cache-format version.
+Splitting avoids generating random PDF document IDs so equivalent parts can
+retain identical bytes. This does not change their rendered text or graphics.
+On a hit, Convert skips extraction but writes Markdown under the new generation
+with the current source and part-version metadata. Stale-generation checks still
+apply before publishing, and Chunk rebuilds current provenance normally.
+`ConversionCacheHit` and `ConversionCacheMiss` logs show reuse; corrupt entries
+log `ConversionCacheInvalid` and are regenerated. Other S3 errors fail explicitly.
+Splitting and downloading parts still occur, and byte differences or changed
+page boundaries can cause misses even when some text is unchanged.
+Only conversions completed after deployment populate the cache; existing
+processed PDFs are not automatically backfilled or reprocessed.
 Parts created before this change retain their original image payloads; upload a
 new PDF version to rebuild them.
 This fast path uses line-based table detection to retain text in shaded boxes; it
@@ -345,6 +369,28 @@ Review also omits recognizable contents-only source fragments, even if an older
 draft contains invented text. This conservative check does not detect every
 unsupported claim.
 
+#### Bedrock usage logs
+
+The Analyze Lambda writes one `BedrockUsage` log event for each returned
+Bedrock response. Events identify the stage (`analysis` or `review`), operation
+(`primary`, `issue_check` or `split_repair`), service tier, model, reasoning
+effort, output-token limit, stop reason and input/output/total token counts.
+`source_id` is a stable hash for grouping calls from the same PDF without
+logging its name or content. Batch responses are logged when their results are
+read. `BedrockUsageMissing` means the response did not contain usage data;
+`ModelCacheHit` events show calls avoided by cached results. These logs report
+tokens, not dollars.
+
+In CloudWatch Logs Insights, select the Analyze Lambda log group and run:
+
+```text
+fields @timestamp, @message
+| filter @message like /BedrockUsage stage=/
+| parse @message /BedrockUsage stage=(?<stage>\S+) operation=(?<operation>\S+) source_id=(?<source_id>\S+) model_id=(?<model_id>\S+) service_tier=(?<service_tier>\S+) reasoning_effort=(?<reasoning_effort>\S+) max_output_tokens=(?<max_output_tokens>\S+) input_tokens=(?<input_tokens>\S+) output_tokens=(?<output_tokens>\S+) total_tokens=(?<total_tokens>\S+)/
+| stats count(*) as calls, sum(input_tokens) as input_tokens, sum(output_tokens) as output_tokens, sum(total_tokens) as total_tokens by source_id, stage, operation, service_tier, reasoning_effort
+| sort source_id, stage, operation
+```
+
 The review verifier publishes its manifest only after every chunk has a current
 review. It retains the staging and analyzed manifest versions, chapter title,
 reviewed chunk versions, hashes and report versions. Repeated verification does
@@ -367,6 +413,10 @@ read access can reference that bucket and key directly.
 Publishing a verified reviewed manifest starts assembly through SQS. The
 assembler reads its exact reviewed chunk versions, verifies their hashes, sorts
 by part and chunk number, and adds one chapter heading using the PDF's `name`.
+Chunks and their exact-version issue reports are fetched in groups of at most
+16 concurrent workers, bounding buffered results while preserving output order
+and sequential review numbering. Fetch or validation failures abort assembly
+without replacing the previous output.
 For each reported issue, numbered `Review N starts` and `Review N ends`
 GitHub warning alerts surround the paragraph containing the model's unique exact
 quote, with the issue text at the start. The markers, quoted excerpt and ordinary
@@ -496,6 +546,16 @@ analyze, batch and verify dead-letter queues and logs. The retained batch bucket
 contains internal inputs, outputs, routes and recovery records; do not delete
 them while work or recovery is pending.
 
+Current objects in the parts, Markdown, chunks and Batch buckets expire after
+60 days, providing a buffer beyond the 14-day queue and 30-day tracking
+lifetimes. In the versioned processing buckets, expired objects become
+noncurrent and those versions expire after another 7 days. The policy also
+applies to existing objects: deploying it makes objects already older than
+60 days eligible for expiry. Finish retries and DLQ recovery before that
+deadline; it is not extended by reading an object or redriving a message.
+Staged sources, analyzed/reviewed results, caches and published output retain
+their existing policies.
+
 To pause Flex analysis, disable the analyze queue trigger. Batch jobs continue
 independently; disabling their queue trigger does not cancel submitted jobs.
 Messages wait in the queue until it is re-enabled:
@@ -525,14 +585,39 @@ quotas and other callers sharing them. Flex throttling is retried through SQS;
 batch inference has separate quotas. Lambda concurrency also counts against
 the account's concurrency limit.
 
-Each PDF processing function has a 15-minute timeout, 4 GiB memory and 10 GiB
-temporary storage. Large or complex PDFs can still exceed these limits,
-including during splitting or conversion of a 50-page part. Image-only PDFs
+Each PDF processing function has a 15-minute timeout and 10 GiB
+temporary storage. Split has 10 GiB memory; Convert and Chunk have 4 GiB.
+Large or complex PDFs can still exceed these limits,
+including during splitting or conversion of a 25-page part. Image-only PDFs
 may not yield usable text; empty extraction fails rather than producing an empty
 chunk. Partial results may already be present when a stage fails; the presence
 of a chunk alone does not prove that the entire PDF finished. Temporary working
 files are cleaned after each operation and after an interrupted invocation when
 processing resumes.
+
+Split, Convert and Chunk log `ProcessingUsage` for each invocation, including
+duration, configured memory, process peak resident memory and sampled `/tmp`
+filesystem usage. Temporary-storage usage is sampled once per second and at
+sampler startup/shutdown, so short-lived peaks can be missed. It includes all
+used space on the temporary filesystem, not just the current operation's files.
+Process peak memory is a high-water mark for the warm process, not an isolated
+per-invocation measurement. Compare it with Lambda's `REPORT` duration, billed
+duration and max-memory-used fields. Timeouts or process termination can prevent
+the custom log from being written; inspect `REPORT` and error logs too.
+
+Select the Split, Convert and Chunk log groups in CloudWatch Logs Insights:
+
+```text
+fields @timestamp, @message
+| filter @message like /ProcessingUsage stage=/
+| parse @message /ProcessingUsage stage=(?<stage>\S+) request_id=(?<request_id>\S+) duration_ms=(?<duration_ms>\S+) memory_limit_mb=(?<memory_limit_mb>\S+) process_peak_memory_mb=(?<process_peak_memory_mb>\S+) tmp_peak_used_mb=(?<tmp_peak_used_mb>\S+)/
+| stats count(*) as invocations, pct(duration_ms, 95) as p95_duration_ms, max(process_peak_memory_mb) as peak_memory_mb, max(tmp_peak_used_mb) as sampled_peak_tmp_mb by stage, memory_limit_mb
+```
+
+Measure representative PDFs before testing smaller allocations. Compare billed
+duration as well as memory, preserve headroom for larger PDFs and temporary
+storage peaks, and check output quality and retries. Memory and temporary-storage
+allocations are unchanged by this instrumentation.
 
 Each processing and staging queue retains messages for 14 days, uses a 90-minute
 visibility timeout, and sends messages to its own dead-letter queue after 100

@@ -831,6 +831,17 @@ class TransferStackTest(unittest.TestCase):
             ))
         template.has_resource_properties("AWS::S3::Bucket", {
             "VersioningConfiguration": {"Status": "Enabled"},
+            "LifecycleConfiguration": {"Rules": [
+                {"Status": "Enabled", "NoncurrentVersionExpiration": {"NoncurrentDays": 7}},
+                {"Status": "Enabled", "ExpirationInDays": 365, "Prefix": "cache/"},
+            ]},
+        })
+        batch_bucket = next(
+            value for key, value in resources.items()
+            if key.startswith("Batch") and value["Type"] == "AWS::S3::Bucket"
+        )
+        self.assertEqual(batch_bucket["Properties"]["LifecycleConfiguration"], {
+            "Rules": [{"Status": "Enabled", "ExpirationInDays": 60}],
         })
         template.has_resource_properties("AWS::Lambda::Function", {
             "Handler": "transfer.analyze_handler",

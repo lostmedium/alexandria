@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import re
+import resource
 import shutil
 import tempfile
 import time
@@ -11,7 +12,9 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from functools import wraps
+from importlib.metadata import version as package_version
 from pathlib import Path
+from threading import Event
 from urllib.parse import unquote_plus
 
 import boto3
@@ -30,6 +33,12 @@ lambda_client = boto3.client(
 )
 PAGE_LIMIT = 25
 CHUNK_LIMIT = 15000
+CONVERSION_OPTIONS = {
+    "show_progress": False, "table_strategy": "lines", "ignore_images": True,
+}
+CONVERTER_VERSIONS = {
+    name: package_version(name) for name in ("pymupdf", "pymupdf4llm")
+}
 WORK_DIR = Path(tempfile.gettempdir()) / "alexandria-processing"
 pymupdf4llm.use_layout(False)
 
@@ -45,6 +54,37 @@ def workdir():
         yield Path(directory)
 
 
+@contextmanager
+def resource_usage(stage, context):
+    started = time.monotonic()
+    stopped = Event()
+    temporary_root = tempfile.gettempdir()
+
+    def sample():
+        peak = shutil.disk_usage(temporary_root).used
+        while not stopped.wait(1):
+            peak = max(peak, shutil.disk_usage(temporary_root).used)
+        return max(peak, shutil.disk_usage(temporary_root).used)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        measurement = executor.submit(sample)
+        try:
+            yield
+        finally:
+            stopped.set()
+            peak_tmp = measurement.result()
+            logger.info(
+                "ProcessingUsage stage=%s request_id=%s duration_ms=%.1f "
+                "memory_limit_mb=%s process_peak_memory_mb=%.1f "
+                "tmp_peak_used_mb=%.1f tmp_sample_interval_ms=1000",
+                stage, getattr(context, "aws_request_id", "unknown"),
+                (time.monotonic() - started) * 1000,
+                getattr(context, "memory_limit_in_mb", "unknown"),
+                resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024,
+                peak_tmp / (1024 * 1024),
+            )
+
+
 class ProcessingPending(RuntimeError):
     pass
 
@@ -52,18 +92,19 @@ class ProcessingPending(RuntimeError):
 def queue_handler(handler):
     @wraps(handler)
     def handle(event, context):
-        failures = []
-        for message in event["Records"]:
-            try:
-                handler({"Records": [message]}, context)
-            except (coordination.LockBusy, ProcessingPending) as error:
-                logger.info("Deferring %s: %s", message["messageId"], error)
-                sqs.change_message_visibility(
-                    QueueUrl=os.environ["QUEUE_URL"],
-                    ReceiptHandle=message["receiptHandle"], VisibilityTimeout=30,
-                )
-                failures.append({"itemIdentifier": message["messageId"]})
-        return {"batchItemFailures": failures}
+        with resource_usage(handler.__name__.removesuffix("_handler"), context):
+            failures = []
+            for message in event["Records"]:
+                try:
+                    handler({"Records": [message]}, context)
+                except (coordination.LockBusy, ProcessingPending) as error:
+                    logger.info("Deferring %s: %s", message["messageId"], error)
+                    sqs.change_message_visibility(
+                        QueueUrl=os.environ["QUEUE_URL"],
+                        ReceiptHandle=message["receiptHandle"], VisibilityTimeout=30,
+                    )
+                    failures.append({"itemIdentifier": message["messageId"]})
+            return {"batchItemFailures": failures}
     return handle
 
 
@@ -195,7 +236,7 @@ def split_handler(event, context):
                                 document, from_page=start,
                                 to_page=min(start + PAGE_LIMIT, document.page_count) - 1,
                             )
-                            part.save(part_path, garbage=4, deflate=True)
+                            part.save(part_path, garbage=4, deflate=True, no_new_id=True)
                         with coordination.locked(source_id):
                             state = coordination.state(source_id)
                             if not state or state.get("generation") != generation or \
@@ -282,6 +323,43 @@ def already_converted(destination, key, version):
     return head.get("Metadata", {}).get("part-version") == version
 
 
+def conversion_cache_key(source):
+    with source.open("rb") as file:
+        digest = hashlib.file_digest(file, "sha256").hexdigest()
+    identity = {
+        "version": 1, "source_sha256": digest, "libraries": CONVERTER_VERSIONS,
+        "use_layout": False, "options": CONVERSION_OPTIONS,
+    }
+    return hashlib.sha256(
+        json.dumps(identity, sort_keys=True).encode("utf-8"),
+    ).hexdigest() + ".md"
+
+
+def read_conversion_cache(key):
+    try:
+        response = s3.get_object(Bucket=os.environ["CONVERSION_CACHE_BUCKET"], Key=key)
+    except ClientError as error:
+        if error.response["Error"]["Code"] in ("404", "NoSuchKey", "NotFound"):
+            return None
+        raise
+    try:
+        raw = response["Body"].read()
+    finally:
+        response["Body"].close()
+    if hashlib.sha256(raw).hexdigest() != response.get("Metadata", {}).get("sha256"):
+        logger.warning("ConversionCacheInvalid key=%s reason=hash_mismatch", key)
+        return None
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        logger.warning("ConversionCacheInvalid key=%s reason=invalid_utf8", key)
+        return None
+    if not text.strip():
+        logger.warning("ConversionCacheInvalid key=%s reason=empty_markdown", key)
+        return None
+    return text
+
+
 @queue_handler
 def convert_handler(event, context):
     destination = os.environ["DESTINATION_BUCKET"]
@@ -310,28 +388,39 @@ def convert_handler(event, context):
                 logger.info("Downloading PDF part %s", key)
                 metadata = download(bucket, key, source, version=obj.get("versionId"))
                 logger.info("Downloaded PDF part %s in %.1f seconds", key, time.monotonic() - started)
-                started = time.monotonic()
-                logger.info("Opening PDF part %s", key)
-                with pymupdf.open(source) as document:
-                    logger.info("Opened PDF part %s in %.1f seconds", key, time.monotonic() - started)
+                cache_key = conversion_cache_key(source)
+                cached = read_conversion_cache(cache_key)
+                if cached is not None:
+                    logger.info("ConversionCacheHit source_id=%s key=%s", source_id, cache_key)
+                    text = cached
+                else:
+                    logger.info("ConversionCacheMiss source_id=%s key=%s", source_id, cache_key)
                     started = time.monotonic()
-                    logger.info("Extracting Markdown from %s", key)
-                    text = pymupdf4llm.to_markdown(
-                        document, show_progress=False, table_strategy="lines",
-                        ignore_images=True,
-                    )
-                    logger.info(
-                        "Extracted Markdown from %s in %.1f seconds",
-                        key, time.monotonic() - started,
-                    )
+                    logger.info("Opening PDF part %s", key)
+                    with pymupdf.open(source) as document:
+                        logger.info("Opened PDF part %s in %.1f seconds", key, time.monotonic() - started)
+                        started = time.monotonic()
+                        logger.info("Extracting Markdown from %s", key)
+                        text = pymupdf4llm.to_markdown(document, **CONVERSION_OPTIONS)
+                        logger.info(
+                            "Extracted Markdown from %s in %.1f seconds",
+                            key, time.monotonic() - started,
+                        )
                 if not text.strip():
                     raise ValueError(f"No Markdown extracted from {key}")
             with coordination.locked(source_id, wait_seconds=2):
                 if not valid_part(bucket, key, obj, source_id, generation):
                     logger.info("Discarding superseded conversion %s", key)
                     continue
+                raw = text.encode("utf-8")
+                if cached is None:
+                    s3.put_object(
+                        Bucket=os.environ["CONVERSION_CACHE_BUCKET"], Key=cache_key,
+                        Body=raw, ContentType="text/markdown; charset=utf-8",
+                        Metadata={"sha256": hashlib.sha256(raw).hexdigest()},
+                    )
                 s3.put_object(
-                    Bucket=destination, Key=key[:-4] + ".md", Body=text.encode("utf-8"),
+                    Bucket=destination, Key=key[:-4] + ".md", Body=raw,
                     ContentType="text/markdown; charset=utf-8",
                     Metadata={**metadata, "part-version": version},
                 )

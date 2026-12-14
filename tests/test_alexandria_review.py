@@ -73,6 +73,7 @@ class ReviewTest(unittest.TestCase):
                     f"{chr(10).join(issues) if issues else 'NONE'}\n<<<END>>>"
                 ),
             }]}},
+            "usage": {"inputTokens": 10, "outputTokens": 5, "totalTokens": 15},
         }
 
     def test_batch_reasoning_block_with_null_text_is_ignored(self):
@@ -326,7 +327,10 @@ class ReviewTest(unittest.TestCase):
         report = json.loads(self.s3.objects[("reviewed", item["metadata"]["report-key"])]["body"])
         self.assertEqual(report["issues"], [])
 
-    @patch.object(transfer, "check_review_issues", side_effect=lambda markdown, issues: (issues, []))
+    @patch.object(
+        transfer, "check_review_issues",
+        side_effect=lambda markdown, issues, *, source_id=None: (issues, []),
+    )
     def test_mixed_contents_and_technical_source_is_reviewed(self, _check):
         self.replace_source(0, CONTENTS_SOURCE + "\nThe key must be rotated.\n")
         self.enable_review()
@@ -339,7 +343,10 @@ class ReviewTest(unittest.TestCase):
         report = json.loads(self.s3.objects[("reviewed", item["metadata"]["report-key"])]["body"])
         self.assertEqual(report["issues"][0]["description"], "Verify the rotation interval.")
 
-    @patch.object(transfer, "check_review_issues", side_effect=lambda markdown, issues: (issues, []))
+    @patch.object(
+        transfer, "check_review_issues",
+        side_effect=lambda markdown, issues, *, source_id=None: (issues, []),
+    )
     def test_review_and_assemble_only_after_all_chunks_complete(self, _check):
         self.enable_review()
         result = transfer.transfer(self.manifest_key)
@@ -909,7 +916,13 @@ class ReviewTest(unittest.TestCase):
             "\n".join(records).encode(), "application/jsonl",
         )
         self.batch.status = "Completed"
-        transfer.analyze_batch(message)
+        with self.assertLogs(transfer.logger, "INFO") as logs:
+            transfer.analyze_batch(message)
+        self.assertTrue(any(
+            "BedrockUsage stage=review operation=primary" in line
+            and "service_tier=batch" in line
+            for line in logs.output
+        ))
         item = self.s3.objects[("reviewed", message["chunks"][2]["key"])]
         report = json.loads(self.s3.objects[("reviewed", item["metadata"]["report-key"])]["body"])
         self.assertEqual(item["body"].decode().strip(), transfer.NO_CONTENT)
@@ -958,6 +971,52 @@ class ReviewTest(unittest.TestCase):
         transfer.analyze(pending)
         self.assertEqual(len(self.bedrock.calls), 1)
         self.assertEqual(transfer.verify(self.manifest_key)["status"], "verified")
+
+
+    def test_bedrock_usage_logs_primary_issue_check_and_split_calls(self):
+        self.enable_review()
+        source_id = "test-source-id"
+        with patch.object(self.bedrock, "converse", return_value=self.response()), \
+                self.assertLogs(transfer.logger, "INFO") as logs:
+            transfer.invoke_model("review input", source_id=source_id)
+        logged = "\n".join(logs.output)
+        self.assertIn(
+            "BedrockUsage stage=review operation=primary source_id=test-source-id",
+            logged,
+        )
+        self.assertIn("input_tokens=10 output_tokens=5 total_tokens=15", logged)
+
+        check = {
+            "stopReason": "end_turn",
+            "output": {"message": {"content": [{"text": json.dumps([
+                {"id": 1, "verdict": "uncertain", "evidence": ""},
+            ])}]}},
+            "usage": {"inputTokens": 7, "outputTokens": 2, "totalTokens": 9},
+        }
+        issues = [{"description": "Check the setting.", "quote": ""}]
+        with patch.object(self.bedrock, "converse", return_value=check), \
+                self.assertLogs(transfer.logger, "INFO") as logs:
+            transfer.check_review_issues("### Topic\n\nDraft.", issues, source_id=source_id)
+        self.assertIn(
+            "BedrockUsage stage=review operation=issue_check source_id=test-source-id",
+            "\n".join(logs.output),
+        )
+        self.assertIn("attempt=1", "\n".join(logs.output))
+
+        chunk = dict(self.chunks[0])
+        chunk.update({
+            "source_version_id": chunk["version_id"],
+            "original_sha256": chunk["sha256"],
+            "chapter_title": "Example service",
+        })
+        with patch.object(self.bedrock, "converse", return_value=self.response()), \
+                self.assertLogs(transfer.logger, "INFO") as logs:
+            transfer.split_review(chunk, "### Topic\n\nDraft.")
+        self.assertIn(
+            "BedrockUsage stage=review operation=split_repair "
+            f"source_id={transfer.source_id_for_chunk(chunk)}",
+            "\n".join(logs.output),
+        )
 
 
 class ReviewStackTest(unittest.TestCase):

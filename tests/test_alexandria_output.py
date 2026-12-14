@@ -4,6 +4,7 @@ import json
 import os
 import unittest
 from pathlib import Path
+from threading import Event
 from unittest.mock import patch
 from urllib.parse import quote_plus
 
@@ -96,9 +97,30 @@ class OutputTest(unittest.TestCase):
         self.assertEqual(item["body"], b"## AWS Example\n\n### First\n\nOne.\n\n### Second\n\nTwo.\n")
         self.assertEqual(item["metadata"]["manifest-version"], self.version)
         requests = [r for r in self.s3.requests if r["Key"].endswith(".md")]
-        self.assertEqual([r["VersionId"] for r in requests],
-                         [self.chunks[2]["version_id"], self.chunks[1]["version_id"],
-                          self.chunks[0]["version_id"]])
+        self.assertCountEqual([r["VersionId"] for r in requests],
+                              [chunk["version_id"] for chunk in self.chunks])
+
+    def test_parallel_reads_complete_out_of_order_without_reordering_output(self):
+        later_read = Event()
+        first = self.chunks[2]["key"]
+        later = self.chunks[0]["key"]
+        read = output.read_reviewed_chunk
+        completed = []
+
+        def delayed(chunk):
+            if chunk["key"] == first and not later_read.wait(5):
+                raise AssertionError("Later chunk was not fetched concurrently")
+            result = read(chunk)
+            completed.append(chunk["key"])
+            if chunk["key"] == later:
+                later_read.set()
+            return result
+
+        with patch.object(output, "read_reviewed_chunk", side_effect=delayed):
+            output.lambda_handler(self.event(self.version), None)
+        self.assertLess(completed.index(later), completed.index(first))
+        self.assertEqual(self.s3.objects[("output", "guides/a.pdf.md")]["body"],
+                         b"## AWS Example\n\n### First\n\nOne.\n\n### Second\n\nTwo.\n")
 
     def test_flagged_fragments_have_numbered_boundaries_and_use_report_version(self):
         flagged = self.chunks[2]

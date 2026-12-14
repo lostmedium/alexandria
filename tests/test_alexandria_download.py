@@ -1,3 +1,4 @@
+import hashlib
 import importlib.util
 import io
 import os
@@ -10,7 +11,7 @@ import aws_cdk as cdk
 import boto3
 from aws_cdk.assertions import Match, Template
 
-from test_alexandria_support import FakeCoordination
+from test_alexandria_support import FakeCoordination, FakeS3
 from alexandria.alexandria_coordination import AlexandriaCoordinationStack
 from alexandria.alexandria_download import AlexandriaDownloadStack
 
@@ -108,7 +109,7 @@ class DownloadHandlerTest(unittest.TestCase):
     def test_upload_before_update_and_cleanup(self):
         table = Mock()
         s3 = Mock()
-        s3.head_object.return_value = {"VersionId": "old"}
+        s3.head_object.return_value = {"VersionId": "old", "Metadata": {"sha256": "0" * 64}}
         invoke = Mock()
         invoke.invoke.return_value = {"Payload": io.BytesIO(b'{"status":"ok"}')}
         order = Mock()
@@ -125,6 +126,9 @@ class DownloadHandlerTest(unittest.TestCase):
         self.assertEqual([entry[0] for entry in order.mock_calls],
                          ["s3.head_object", "lambda.invoke", "s3.upload_file", "table.update_item"])
         self.assertEqual(s3.upload_file.call_args.args[1:], ("bucket", "guide.pdf"))
+        self.assertEqual(s3.upload_file.call_args.kwargs["ExtraArgs"]["Metadata"], {
+            "sha256": hashlib.sha256(b"%PDF-1.7\ncontent").hexdigest(),
+        })
         self.assertEqual(table.update_item.call_args.kwargs["ExpressionAttributeValues"],
                          {":date": "new date"})
         self.assertEqual(list(self.work_dir.iterdir()), [])
@@ -139,12 +143,82 @@ class DownloadHandlerTest(unittest.TestCase):
         invoke.invoke.assert_not_called()
         table.update_item.assert_not_called()
 
+    def test_identical_pdf_preserves_version_and_state_with_or_without_metadata(self):
+        data = b"%PDF-1.7\nsame content"
+        for metadata in ({}, {"sha256": hashlib.sha256(data).hexdigest()}):
+            with self.subTest(metadata=metadata):
+                s3, table = FakeS3(), Mock()
+                version = s3.put_object("bucket", "guide.pdf", data, "application/pdf", metadata)
+                source = handler.coordination.source_id("guide.pdf")
+                handler.coordination.put_state(source, status="ready", version=version["VersionId"])
+                before = dict(handler.coordination.state(source))
+                with patch.object(handler, "newest_rss_date", return_value="new"), \
+                     patch.object(handler.http, "request", return_value=response(data)), \
+                     patch.object(handler, "s3", s3), \
+                     patch.object(handler, "lambda_client") as invoke, \
+                     self.assertLogs(handler.logger, "INFO") as logs:
+                    handler.process_item(table, "bucket", self.item)
+                self.assertEqual(s3.head_object("bucket", "guide.pdf")["VersionId"],
+                                 version["VersionId"])
+                self.assertEqual(handler.coordination.state(source), before)
+                invoke.invoke.assert_not_called()
+                table.update_item.assert_called_once()
+                self.assertIn("PdfContentUnchanged", "\n".join(logs.output))
+                if not metadata:
+                    self.assertEqual(s3.requests[0]["VersionId"], version["VersionId"])
+                else:
+                    self.assertEqual(s3.requests, [])
+
+    def test_missing_or_blocked_pdf_is_uploaded_even_with_identical_content(self):
+        data = b"%PDF-1.7\nsame content"
+        for existing in (False, True):
+            with self.subTest(existing=existing):
+                s3, table, invoke = FakeS3(), Mock(), Mock()
+                if existing:
+                    version = s3.put_object("bucket", "guide.pdf", data, "application/pdf",
+                                            {"sha256": hashlib.sha256(data).hexdigest()})
+                    handler.coordination.put_state(
+                        handler.coordination.source_id("guide.pdf"),
+                        status="blocked", version=version["VersionId"],
+                    )
+                invoke.invoke.return_value = {"Payload": io.BytesIO(b"{}")}
+                with patch.object(handler, "newest_rss_date", return_value="new"), \
+                     patch.object(handler.http, "request", return_value=response(data)), \
+                     patch.object(handler, "s3", s3), \
+                     patch.object(handler, "lambda_client", invoke), \
+                     patch.dict(os.environ, {"CLEANUP_FUNCTION_NAME": "cleanup"}):
+                    handler.process_item(table, "bucket", self.item)
+                invoke.invoke.assert_called_once()
+                table.update_item.assert_called_once()
+                self.assertEqual(s3.objects[("bucket", "guide.pdf")]["body"], data)
+                if existing:
+                    self.assertNotEqual(s3.head_object("bucket", "guide.pdf")["VersionId"],
+                                        version["VersionId"])
+
+    def test_stored_pdf_read_failure_preserves_intermediates_and_date(self):
+        table, s3 = Mock(), Mock()
+        s3.head_object.return_value = {"VersionId": "old"}
+        s3.get_object.side_effect = OSError("read failed")
+        with patch.object(handler, "newest_rss_date", return_value="new"), \
+             patch.object(handler.http, "request", return_value=response(b"%PDF-1.7\ncontent")), \
+             patch.object(handler, "s3", s3), \
+             patch.object(handler, "lambda_client") as invoke:
+            with self.assertRaisesRegex(OSError, "read failed"):
+                handler.process_item(table, "bucket", self.item)
+        invoke.invoke.assert_not_called()
+        s3.upload_file.assert_not_called()
+        table.update_item.assert_not_called()
+        self.assertIsNone(handler.coordination.state(handler.coordination.source_id("guide.pdf")))
+
     def test_invalid_pdf_or_upload_failure_does_not_update(self):
         for data, upload_error in [(b"<html>not a PDF</html>", None),
                                    (b"%PDF-1.7\ncontent", OSError("upload failed"))]:
             with self.subTest(data=data):
                 table = Mock()
                 s3 = Mock()
+                s3.head_object.return_value = {
+                    "VersionId": "old", "Metadata": {"sha256": "0" * 64},
+                }
                 s3.upload_file.side_effect = upload_error
                 invoke = Mock()
                 invoke.invoke.return_value = {"Payload": io.BytesIO(b"{}")}
@@ -156,23 +230,28 @@ class DownloadHandlerTest(unittest.TestCase):
                     with self.assertRaises((ValueError, OSError)):
                         handler.process_item(table, "bucket", self.item)
                 table.update_item.assert_not_called()
+                if not data.startswith(b"%PDF"):
+                    invoke.invoke.assert_not_called()
+                    self.assertIsNone(handler.coordination.state(
+                        handler.coordination.source_id("guide.pdf")
+                    ))
                 self.assertEqual(list(self.work_dir.iterdir()), [])
 
-    def test_cleanup_failure_prevents_download_and_update(self):
+    def test_cleanup_failure_after_download_prevents_upload_and_update(self):
         table, invoke = Mock(), Mock()
         s3 = Mock()
-        s3.head_object.return_value = {"VersionId": "old"}
+        s3.head_object.return_value = {"VersionId": "old", "Metadata": {"sha256": "0" * 64}}
         invoke.invoke.return_value = {
             "FunctionError": "Unhandled", "Payload": io.BytesIO(b"cleanup error"),
         }
         with patch.object(handler, "newest_rss_date", return_value="new"), \
              patch.object(handler, "lambda_client", invoke), \
              patch.object(handler, "s3", s3), \
-             patch.object(handler, "download_pdf") as download, \
+             patch.object(handler.http, "request", return_value=response(b"%PDF-1.7\ncontent")), \
              patch.dict(os.environ, {"CLEANUP_FUNCTION_NAME": "cleanup"}):
             with self.assertRaisesRegex(RuntimeError, "cleanup error"):
                 handler.process_item(table, "bucket", self.item)
-        download.assert_not_called()
+        s3.upload_file.assert_not_called()
         table.update_item.assert_not_called()
         self.assertEqual(handler.coordination.state(
             handler.coordination.source_id(self.item["fname"])
