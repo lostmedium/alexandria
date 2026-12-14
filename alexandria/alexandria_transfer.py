@@ -39,7 +39,10 @@ class AlexandriaTransferStack(Stack):
             enforce_ssl=True,
             removal_policy=RemovalPolicy.RETAIN,
             versioned=True,
-            lifecycle_rules=[s3.LifecycleRule(noncurrent_version_expiration=Duration.days(7))],
+            lifecycle_rules=[
+                s3.LifecycleRule(noncurrent_version_expiration=Duration.days(7)),
+                s3.LifecycleRule(expiration=Duration.days(365), prefix="cache/"),
+            ],
         )
         self.analyzed_bucket_name = analyzed.bucket_name
         if review_mode:

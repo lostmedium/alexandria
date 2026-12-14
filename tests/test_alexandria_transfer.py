@@ -246,6 +246,46 @@ class TransferTest(unittest.TestCase):
         self.assertNotIn(("analyzed", self.prefix + "obsolete.md"), self.s3.objects)
         self.assertIn(("analyzed", "other/untouched.md"), self.s3.objects)
 
+    def test_exact_analysis_cache_hit_skips_model_call(self):
+        chunk = self.chunks[0]
+        transfer.write_model_cache(chunk, {"markdown": "### Cached\n\nReusable notes."})
+
+        result = transfer.transfer_handler({"source_key": self.source_key}, None)
+
+        self.assertEqual(result["cache_candidates"], 1)
+        messages = self.sqs.messages["analyze"]
+        cached = next(message for message in messages if message.get("cache_hit"))
+        self.assertEqual(cached["chunk"]["key"], chunk["key"])
+        transfer.analyze_handler(self.sqs_event(cached), None)
+
+        self.assertEqual(self.bedrock.calls, [])
+        output = self.s3.objects[("analyzed", chunk["key"])]["body"].decode()
+        self.assertTrue(output.startswith(
+            f"> Source: {self.source_key}\n> Section: Topic 1\n> Chunk 1 of 3\n\n"
+            "### Cached\n"
+        ))
+        self.assertEqual(
+            self.s3.objects[("analyzed", chunk["key"])]["metadata"]["source-sha256"],
+            chunk["sha256"],
+        )
+
+    def test_analysis_cache_key_is_content_addressed_not_version_addressed(self):
+        chunk = self.chunks[0]
+        original_cache_key = transfer.model_cache_key(chunk)
+        updated_key = chunk["key"].replace("__generation-g__", "__generation-new__")
+        self.assertEqual(
+            original_cache_key,
+            transfer.model_cache_key({**chunk, "key": updated_key}),
+        )
+        self.assertNotEqual(
+            original_cache_key,
+            transfer.model_cache_key({**chunk, "sha256": "0" * 64}),
+        )
+        with patch.object(transfer, "PROMPT_SHA256", "1" * 64):
+            self.assertNotEqual(original_cache_key, transfer.model_cache_key(chunk))
+        with patch.dict(os.environ, {"MODEL_ID": "different-model"}):
+            self.assertNotEqual(original_cache_key, transfer.model_cache_key(chunk))
+
     def test_manual_transfer_resumes_and_verification_reports_missing_chunks(self):
         self.analyzed(self.chunks[0])
         result = transfer.verify_handler({"source_key": self.source_key}, None)

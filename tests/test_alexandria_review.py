@@ -88,6 +88,39 @@ class ReviewTest(unittest.TestCase):
         issues = [{"description": "Check the detail.", "quote": ""}]
         self.assertEqual(review.parse_issue_check(response, "### Topic", issues), (issues, []))
 
+    def test_exact_review_cache_hit_skips_review_and_issue_check(self):
+        self.enable_review()
+        manifest, _ = transfer.current_manifest(self.manifest_key)
+        chunk = manifest["chunks"][0]
+        transfer.write_model_cache(chunk, {
+            "markdown": "### Topic\n\nPreviously reviewed detail.",
+            "issues": [{"description": "Check the source note.", "quote": "source text"}],
+            "resolved_issues": [{
+                "issue": {"description": "Corrected detail.", "quote": "old wording"},
+                "evidence": "Previously reviewed detail.",
+            }],
+        })
+
+        result = transfer.transfer_handler({"source_key": self.source_key}, None)
+
+        self.assertEqual(result["cache_candidates"], 1)
+        message = next(
+            item for item in self.sqs.messages["analyze"] if item.get("cache_hit")
+        )
+        transfer.analyze_handler(transfer_tests.TransferTest.sqs_event(message), None)
+
+        self.assertEqual(self.bedrock.calls, [])
+        output = self.s3.objects[("reviewed", chunk["key"])]
+        self.assertEqual(
+            output["body"].decode(),
+            "### Topic\n\nPreviously reviewed detail.\n",
+        )
+        self.assertIn("report-key", output["metadata"])
+        report = self.s3.objects[("reviewed", output["metadata"]["report-key"])]["body"]
+        report = json.loads(report)
+        self.assertEqual(len(report["issues"]), 1)
+        self.assertEqual(len(report["resolved_issues"]), 1)
+
     def replace_first_draft(self, draft=None, *, content_filtered=False):
         draft = draft or "### First\n\nFirst draft.\n\n### Second\n\nSecond draft.\n"
         version = self.s3.put_object(

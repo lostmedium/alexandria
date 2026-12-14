@@ -535,8 +535,23 @@ class ProcessingTest(unittest.TestCase):
             pixmap = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 10, 10))
             pixmap.clear_with(255)
             page.insert_image(pymupdf.Rect(72, 100, 172, 200), pixmap=pixmap)
-            self.run_split(self.put_pdf("guide.pdf", pdf.tobytes()))
+            original = pdf.tobytes()
+        with pymupdf.open(stream=original) as source:
+            expected = processing.pymupdf4llm.to_markdown(
+                source, show_progress=False, table_strategy="lines", ignore_images=True,
+            )
+        self.run_split(self.put_pdf("guide.pdf", original))
         part = next(key for bucket, key in self.s3.objects if bucket == "parts")
+        with pymupdf.open(stream=self.s3.objects[("parts", part)]["body"]) as stripped:
+            image_xrefs = {
+                image[0] for page in stripped for image in page.get_images(full=True)
+            }
+            self.assertTrue(image_xrefs)
+            self.assertTrue(all(
+                stripped.extract_image(xref)["width"] == 1
+                and stripped.extract_image(xref)["height"] == 1
+                for xref in image_xrefs
+            ))
         with patch.object(
             pymupdf.Page, "get_image_rects",
             side_effect=AssertionError("Image decoding must not run"),
@@ -544,6 +559,15 @@ class ProcessingTest(unittest.TestCase):
             processing.convert_handler(self.object_event("parts", part), None)
         text = self.s3.objects[("markdown", part[:-4] + ".md")]["body"].decode()
         self.assertIn("Searchable guide", text)
+        self.assertEqual(text, expected)
+        self.run_chunk(part[:-4] + ".md")
+        chunk_key = next(
+            key for bucket, key in self.s3.objects
+            if bucket == "chunks" and "-chunk-" in key
+        )
+        chunk = self.s3.objects[("chunks", chunk_key)]["body"].decode()
+        self.assertIn("> Part: 000001\n", chunk)
+        self.assertNotIn(f"> Part: {part}\n", chunk)
 
     def test_native_conversion_keeps_text_inside_shaded_boxes(self):
         with pymupdf.open() as pdf:

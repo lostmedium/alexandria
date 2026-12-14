@@ -29,6 +29,8 @@ MAX_REVIEW_DRAFT_BYTES = 256000
 BATCH_SIZE = 100
 HIGH_COMPRESSION_RATIO = 0.15
 RUN_TTL_SECONDS = 30 * 24 * 60 * 60
+# Bump whenever model request framing or stage inference settings change.
+CACHE_VERSION = 1
 RETRYABLE_ERRORS = {
     "ThrottlingException", "ServiceUnavailableException", "ModelNotReadyException",
     "InternalServerException", "ModelTimeoutException",
@@ -216,6 +218,102 @@ def analysis(chunk):
     return result
 
 
+def model_cache_key(chunk):
+    stage = "review" if review_stage else "analysis"
+    identity = {
+        "version": CACHE_VERSION,
+        "stage": stage,
+        "model_id": os.environ["MODEL_ID"],
+        "prompt_sha256": PROMPT_SHA256,
+        "max_output_tokens": os.environ["MAX_OUTPUT_TOKENS"],
+    }
+    if review_stage:
+        match = re.search(r"__part-(\d+)-chunk-(\d+)-[0-9a-f]{64}\.md$", chunk["key"])
+        if not match:
+            raise ValueError(f"Invalid chunk position for model cache: {chunk['key']}")
+        identity.update({
+            "source_sha256": chunk["original_sha256"],
+            "draft_sha256": chunk["sha256"],
+            "chapter_title": chunk["chapter_title"],
+            "part": int(match[1]),
+            "chunk": int(match[2]),
+        })
+    else:
+        identity["source_sha256"] = chunk["sha256"]
+    digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    return f"cache/{stage}/{digest}.json"
+
+
+def model_cache_exists(chunk):
+    try:
+        key = model_cache_key(chunk)
+    except ValueError as error:
+        logger.info("Skipping model cache for %s: %s", chunk["key"], error)
+        return False
+    try:
+        s3.head_object(
+            Bucket=os.environ["ANALYZED_BUCKET"], Key=key,
+        )
+    except ClientError as error:
+        if missing(error):
+            return False
+        raise
+    return True
+
+
+def read_model_cache(chunk):
+    key = model_cache_key(chunk)
+    try:
+        response = s3.get_object(Bucket=os.environ["ANALYZED_BUCKET"], Key=key)
+    except ClientError as error:
+        if missing(error):
+            return None
+        raise
+    body = response["Body"]
+    try:
+        data = body.read()
+    finally:
+        body.close()
+    if hashlib.sha256(data).hexdigest() != response.get("Metadata", {}).get("sha256"):
+        logger.warning("Ignoring corrupt model cache object %s", key)
+        return None
+    try:
+        cached = json.loads(data)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        logger.warning("Ignoring invalid model cache JSON %s", key)
+        return None
+    stage = "review" if review_stage else "analysis"
+    if not isinstance(cached, dict):
+        logger.warning("Ignoring invalid model cache object %s", key)
+        return None
+    result = cached.get("result")
+    if (cached.get("version") != CACHE_VERSION or cached.get("stage") != stage
+            or not isinstance(result, dict) or not isinstance(result.get("markdown"), str)):
+        logger.warning("Ignoring incompatible model cache object %s", key)
+        return None
+    if review_stage and (
+        not isinstance(result.get("issues"), list)
+        or not isinstance(result.get("resolved_issues"), list)
+    ):
+        logger.warning("Ignoring incomplete review cache object %s", key)
+        return None
+    return result
+
+
+def write_model_cache(chunk, result):
+    stage = "review" if review_stage else "analysis"
+    body = json.dumps({
+        "version": CACHE_VERSION, "stage": stage, "result": result,
+    }, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    try:
+        s3.put_object(
+            Bucket=os.environ["ANALYZED_BUCKET"], Key=model_cache_key(chunk), Body=body,
+            ContentType="application/json", Metadata={"sha256": hashlib.sha256(body).hexdigest()},
+        )
+    except ClientError:
+        logger.exception("Could not save model cache for %s", chunk["key"])
+
+
 def analyses(chunks):
     with ThreadPoolExecutor(max_workers=16) as executor:
         return list(executor.map(analysis, chunks))
@@ -288,11 +386,25 @@ def transfer(manifest_key, manifest_version=None):
             "manifest_key": manifest_key, "manifest_version": version, "run": run,
             "chunks": len(chunks), "queued": 0, "skipped": len(chunks), "batch": 0, "flex": 0,
         }
+    cacheable = [
+        chunk for chunk in pending
+        if not (review_stage and chunk.get("content_filtered"))
+    ]
+    with ThreadPoolExecutor(max_workers=16) as executor:
+        cache_candidates = [
+            chunk for chunk, exists in zip(
+                cacheable, executor.map(model_cache_exists, cacheable),
+            ) if exists
+        ]
+    cached_keys = {chunk["key"] for chunk in cache_candidates}
     filtered_review = [
-        chunk for chunk in pending if review_stage and chunk.get("content_filtered")
+        chunk for chunk in pending
+        if review_stage and chunk.get("content_filtered") and chunk["key"] not in cached_keys
     ]
     batchable = [
-        chunk for chunk in pending if not (review_stage and chunk.get("content_filtered"))
+        chunk for chunk in pending
+        if chunk["key"] not in cached_keys
+        and not (review_stage and chunk.get("content_filtered"))
     ]
     batch_count = len(batchable) // BATCH_SIZE * BATCH_SIZE
     if batch_count:
@@ -311,23 +423,27 @@ def transfer(manifest_key, manifest_version=None):
             }),
         )
     flex = filtered_review + batchable[batch_count:]
-    for offset in range(0, len(flex), 10):
+    queued = [(chunk, True) for chunk in cache_candidates]
+    queued.extend((chunk, False) for chunk in flex)
+    for offset in range(0, len(queued), 10):
         entries = [{
             "Id": str(index),
             "MessageBody": json.dumps({
                 "run": run, "manifest_key": manifest_key, "manifest_version": version,
-                "chunk": chunk,
+                "chunk": chunk, **({"cache_hit": True} if cache_hit else {}),
             }),
-        } for index, chunk in enumerate(flex[offset:offset + 10])]
+        } for index, (chunk, cache_hit) in enumerate(queued[offset:offset + 10])]
         result = sqs.send_message_batch(QueueUrl=os.environ["ANALYZE_QUEUE_URL"], Entries=entries)
         if result.get("Failed"):
             raise RuntimeError(f"Failed to queue chunks for analysis: {result['Failed']}")
-    logger.info("Queued %d batch and %d Flex chunks from %s (run %s)",
-                batch_count, len(flex), manifest_key, run)
+    logger.info(
+        "Queued %d batch, %d Flex and %d cache-candidate chunks from %s (run %s)",
+        batch_count, len(flex), len(cache_candidates), manifest_key, run,
+    )
     return {
         "manifest_key": manifest_key, "manifest_version": version, "run": run,
         "chunks": len(chunks), "queued": len(pending), "skipped": len(chunks) - len(pending),
-        "batch": batch_count, "flex": len(flex),
+        "batch": batch_count, "flex": len(flex), "cache_candidates": len(cache_candidates),
     }
 
 
@@ -534,9 +650,34 @@ def validate_review_result(chunk, raw, result):
     return output
 
 
-def save_review_result(chunk, raw, result, response, *, extra_issues=()):
+def validate_cached_issues(output, issues, resolved):
+    if not isinstance(issues, list) or not isinstance(resolved, list):
+        raise InvalidModelResponse("Cached review issue report is invalid")
+    for issue in issues:
+        if (not isinstance(issue, dict) or not isinstance(issue.get("description"), str)
+                or not isinstance(issue.get("quote"), str)):
+            raise InvalidModelResponse("Cached review issue is invalid")
+    for item in resolved:
+        if (not isinstance(item, dict) or not isinstance(item.get("issue"), dict)
+                or not isinstance(item.get("evidence"), str) or not item["evidence"]
+                or item["evidence"] not in output):
+            raise InvalidModelResponse("Cached review evidence is invalid")
+        issue = item["issue"]
+        if (not isinstance(issue.get("description"), str)
+                or not isinstance(issue.get("quote"), str)):
+            raise InvalidModelResponse("Cached resolved issue is invalid")
+
+
+def save_review_result(
+    chunk, raw, result, response, *, extra_issues=(), checked_issues=None,
+):
     output = validate_review_result(chunk, raw, result)
-    issues, resolved = check_review_issues(output, result["issues"])
+    if checked_issues is None:
+        issues, resolved = check_review_issues(output, result["issues"])
+    else:
+        issues, resolved = checked_issues
+        validate_cached_issues(output, issues, resolved)
+        issues, resolved = list(issues), list(resolved)
     issues.extend(extra_issues)
     if resolved:
         logger.info("ReviewResolvedIssues key=%s count=%d", chunk["key"], len(resolved))
@@ -553,6 +694,7 @@ def save_review_result(chunk, raw, result, response, *, extra_issues=()):
     if issues:
         logger.warning("ReviewIssues key=%s report=%s", chunk["key"], report_key)
     save_output(chunk, raw, "", output, response, report_key, report["VersionId"])
+    return {"markdown": output, "issues": issues, "resolved_issues": resolved}
 
 
 def filtered_review_result(chunk):
@@ -570,12 +712,6 @@ def parse_review_response(response):
         return review_stage.parse_response(response)
     except review_stage.InvalidReviewResponse as error:
         raise InvalidModelResponse(str(error)) from error
-
-
-def save_response(chunk, raw, provenance, response):
-    if review_stage:
-        return save_review_result(chunk, raw, parse_review_response(response), response)
-    save_output(chunk, raw, provenance, parse_response(response), response)
 
 
 def save_contents_only(chunk, raw, provenance):
@@ -617,6 +753,30 @@ def save_output(
         Metadata=metadata,
     )
     logger.info("Analyzed %s ratio=%.2f usage=%s", chunk["key"], ratio, response.get("usage", {}))
+
+
+def save_cached_result(chunk, raw, provenance, cached):
+    if review_stage:
+        return save_review_result(
+            chunk, raw, {"markdown": cached["markdown"], "issues": []}, {},
+            checked_issues=(cached["issues"], cached["resolved_issues"]),
+        )
+    validate_markdown(cached["markdown"])
+    save_output(chunk, raw, provenance, cached["markdown"], {})
+    return cached
+
+
+def save_response(chunk, raw, provenance, response):
+    if review_stage:
+        cached = save_review_result(
+            chunk, raw, parse_review_response(response), response,
+        )
+    else:
+        output = parse_response(response)
+        save_output(chunk, raw, provenance, output, response)
+        cached = {"markdown": output}
+    write_model_cache(chunk, cached)
+    return cached
 
 
 def complete(message, *, notify=True):
@@ -780,6 +940,21 @@ def analyze(message):
     with coordination.locked(hashlib.sha256(chunk["key"].encode()).hexdigest()):
         if analysis(chunk) is None:
             raw, text, provenance = read_chunk(chunk)
+            if message.get("cache_hit"):
+                cached = read_model_cache(chunk)
+                if cached is None:
+                    logger.warning("Model cache disappeared before use for %s", chunk["key"])
+                else:
+                    try:
+                        save_cached_result(chunk, raw, provenance, cached)
+                    except InvalidModelResponse as error:
+                        logger.warning("Ignoring invalid model cache for %s: %s",
+                                       chunk["key"], error)
+                    else:
+                        logger.info("ModelCacheHit stage=%s key=%s",
+                                    "review" if review_stage else "analysis", chunk["key"])
+                        complete(message)
+                        return
             if review_stage and chunk.get("content_filtered"):
                 save_review_result(
                     chunk, raw, filtered_review_result(chunk), {},
@@ -810,7 +985,8 @@ def analyze(message):
                 except InvalidModelResponse as error:
                     logger.warning("Retrying invalid saved review for %s: %s", chunk["key"], error)
                 else:
-                    save_review_result(chunk, raw, result, response)
+                    cached = save_review_result(chunk, raw, result, response)
+                    write_model_cache(chunk, cached)
                     complete(message)
                     return
             split_requested = message.get("split_review", False)
@@ -979,7 +1155,10 @@ def analyze_batch(message):
                                     )
                                     checks.append((chunk, digest))
                                 else:
-                                    save_review_result(chunk, raw, parsed, record["modelOutput"])
+                                    cached = save_review_result(
+                                        chunk, raw, parsed, record["modelOutput"],
+                                    )
+                                    write_model_cache(chunk, cached)
                             else:
                                 save_response(chunk, raw, provenance, record["modelOutput"])
                         except (ValueError, KeyError, TypeError) as error:

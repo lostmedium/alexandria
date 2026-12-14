@@ -114,11 +114,14 @@ Only object-created events start processing; non-PDF source keys are ignored.
 When a PDF is overwritten, events from older versions are skipped rather than
 processing them as the replacement.
 
-PDFs are split into parts of at most 25 pages using PyMuPDF, without expensive
-deduplication or recompression. Parts convert in parallel using pymupdf4llm's
-native text/table extraction, with ML layout analysis and OCR disabled.
-Conversion ignores images to avoid decoding large image resources during
-layout detection; searchable text is retained, but image content is not extracted.
+PDFs are split into parts of at most 25 pages using PyMuPDF. Since conversion
+intentionally ignores images, the splitter removes image payloads from each
+temporary part before uploading it and saves the part with compression. Searchable
+text and vector elements are retained, but image content is not extracted.
+Parts convert in parallel using pymupdf4llm's native text/table extraction, with
+ML layout analysis and OCR disabled.
+Parts created before this change retain their original image payloads; upload a
+new PDF version to rebuild them.
 This fast path uses line-based table detection to retain text in shaded boxes; it
 can render such boxes as tables and can differ from ML layout extraction on
 complex page layouts.
@@ -153,9 +156,9 @@ already-split version reuse its generation. The chunk hash is SHA-256 of the
 entire chunk, including provenance.
 
 Parts and Markdown retain the original source key as base64-encoded object
-metadata. Each chunk includes the source key, part, document title and section
-when available, and chunk position in its text; its metadata contains the
-chunk hash. The splitter uses the event ETag to check the downloaded PDF.
+metadata. Each chunk includes the source key, stable part number, document title
+and section when available, and chunk position in its text; its metadata
+contains the chunk hash. The splitter uses the event ETag to check the downloaded PDF.
 Duplicate conversion events reuse Markdown for the same part S3 version rather
 than extracting again. Chunking reuses existing content-addressed chunks and
 uploads missing chunks using up to 16 concurrent S3 requests. A new split
@@ -221,6 +224,16 @@ if a newer manifest has replaced it. It then queues every listed chunk that
 does not already have a current analysis. An analysis is current when the
 analyzed object's `source-sha256`, `prompt-sha256` and `model-id` metadata
 match the staged chunk, the prompt and the model.
+
+Validated analysis and review results are also kept in a content-addressed
+`cache/` prefix for up to 365 days. Cache identity includes the exact source
+content, model, prompt and output-token limit; review identity also includes the
+exact analyzed draft, chapter title and chunk position. Unchanged chunks can
+reuse both completed passes, including review issue results, while changed
+chunks still receive the normal analysis and review. Cache entries are private
+objects in the versioned analyzed/reviewed bucket; their noncurrent versions
+expire after seven days. The cache is populated by successful model results
+after deployment; existing results are not backfilled automatically.
 
 For each PDF, complete groups of 100 pending chunks use asynchronous Bedrock
 batch inference; the remaining 0–99 use the Flex service tier. Both use the

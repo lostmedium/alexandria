@@ -166,6 +166,28 @@ def split_handler(event, context):
                             source_id, status="splitting", source_key=key, version=version,
                             generation=generation, revision=revision_id, expected=expected,
                         )
+                    image_xrefs = {
+                        xref for xref in range(1, document.xref_length())
+                        if document.xref_get_key(xref, "Subtype") == ("name", "/Image")
+                    }
+                    remaining_images = set(image_xrefs)
+                    for page in document:
+                        for xref in {image[0] for image in page.get_images(full=True)} \
+                                & remaining_images:
+                            page.delete_image(xref)
+                            remaining_images.remove(xref)
+                        if not remaining_images:
+                            break
+                    if image_xrefs - remaining_images:
+                        logger.info(
+                            "Removed %d image payloads from %s",
+                            len(image_xrefs - remaining_images), key,
+                        )
+                    if remaining_images:
+                        logger.info(
+                            "Found %d unreferenced image objects in %s",
+                            len(remaining_images), key,
+                        )
                     for index, start in enumerate(range(0, document.page_count, PAGE_LIMIT), 1):
                         part_path = directory / "part.pdf"
                         with pymupdf.open() as part:
@@ -173,7 +195,7 @@ def split_handler(event, context):
                                 document, from_page=start,
                                 to_page=min(start + PAGE_LIMIT, document.page_count) - 1,
                             )
-                            part.save(part_path)
+                            part.save(part_path, garbage=4, deflate=True)
                         with coordination.locked(source_id):
                             state = coordination.state(source_id)
                             if not state or state.get("generation") != generation or \
@@ -453,7 +475,7 @@ def chunk_handler(event, context):
                 (line.lstrip("#").strip().removesuffix(" (continued)")
                  for line in chunk.splitlines() if re.match(r"^#{1,2}\s", line)), ""
             )
-            preamble = [f"> Source: {source_key}", f"> Part: {key}"]
+            preamble = [f"> Source: {source_key}", f"> Part: {part}"]
             if title:
                 preamble.append(f"> Document: {title}")
             if heading and heading != title:
