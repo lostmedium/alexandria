@@ -74,6 +74,13 @@ use an empty string as evidence. Copy evidence exactly as it appears, including
 Markdown formatting and punctuation; do not paraphrase or combine excerpts.
 If you cannot provide an exact quote, choose uncertain."""
 
+ISSUE_RECOVERY_PROMPT = """Your response omitted the required issues section. Check the final
+Markdown you just wrote against the supplied source. Report only material problems that remain
+unresolved in that final Markdown. Return only <<<ISSUES>>> on its own line, then NONE if there
+are no issues. Otherwise, for each issue return <<<ISSUE>>>, the description, <<<QUOTE>>>, an
+exact quote from the final Markdown or NONE, and <<<END ISSUE>>>. Put each marker on its own line.
+Finish with <<<END>>> on its own line. Do not repeat or revise the Markdown."""
+
 
 def load_json(s3, bucket, key, version):
     body = s3.get_object(Bucket=bucket, Key=key, VersionId=version)["Body"]
@@ -266,7 +273,7 @@ def parse_issue_check(response, markdown, issues, *, nonverbatim=None):
     return kept, resolved
 
 
-def parse_response(response):
+def parse_response(response, *, strict_issue_format=False):
     if response.get("stopReason") != "end_turn":
         if response.get("stopReason") == "malformed_model_output":
             raise InvalidReviewResponse("Model returned malformed output")
@@ -289,6 +296,8 @@ def parse_response(response):
     if not issues:
         raise InvalidReviewResponse("Review response has no issues section")
     if re.fullmatch(r"NONE(?:\s*(?:<<<(?:\s*END ISSUES?>{2,3})?|>>>))*", issues):
+        if strict_issue_format and issues != "NONE":
+            raise InvalidReviewResponse("Review issue section has extra markers")
         return {"markdown": markdown, "issues": []}
     pattern = re.compile(
         r"<<<ISSUE>>>[ \t]*(.*?)<<<\s*QUOTE>{2,3}[ \t]*(.*?)<<<\s*END ISSUE>>>",
@@ -296,6 +305,8 @@ def parse_response(response):
     )
     found = list(pattern.finditer(issues))
     if not found or pattern.sub("", issues).strip():
+        if strict_issue_format:
+            raise InvalidReviewResponse("Review issue quotes were malformed")
         logging.getLogger(__name__).warning("Review issue quotes were malformed; marking entire fragment")
         return {"markdown": markdown, "issues": [{"description": issues, "quote": ""}]}
     result = []

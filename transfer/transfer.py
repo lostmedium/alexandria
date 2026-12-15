@@ -26,6 +26,7 @@ batch_client = boto3.client("bedrock")
 
 MAX_CHUNK_BYTES = 100000
 MAX_REVIEW_DRAFT_BYTES = 256000
+MAX_ISSUE_RECOVERY_TOKENS = 16384
 BATCH_SIZE = 100
 HIGH_COMPRESSION_RATIO = 0.15
 RUN_TTL_SECONDS = 30 * 24 * 60 * 60
@@ -520,6 +521,7 @@ def source_id_for_chunk(chunk):
 
 def log_bedrock_usage(
     response, *, operation, source_id, service_tier, max_output_tokens, attempt=None,
+    reasoning_effort=None,
 ):
     usage = response.get("usage") if isinstance(response, dict) else None
     stage = "review" if review_stage else "analysis"
@@ -536,7 +538,7 @@ def log_bedrock_usage(
         "reasoning_effort=%s max_output_tokens=%s input_tokens=%s output_tokens=%s "
         "total_tokens=%s stop_reason=%s attempt=%s usage_json=%s",
         stage, operation, source_id or "unknown", os.environ["MODEL_ID"], service_tier,
-        reasoning.get("maxReasoningEffort", reasoning.get("type", "unknown")),
+        reasoning_effort or reasoning.get("maxReasoningEffort", reasoning.get("type", "unknown")),
         max_output_tokens, usage.get("inputTokens", "unknown"),
         usage.get("outputTokens", "unknown"), usage.get("totalTokens", "unknown"),
         response.get("stopReason", "unknown"), attempt if attempt is not None else "n/a",
@@ -756,11 +758,66 @@ def filtered_review_result(chunk):
     return {"markdown": draft + fence, "issues": []}
 
 
-def parse_review_response(response):
+def parse_review_response(response, *, strict_issue_format=False):
     try:
-        return review_stage.parse_response(response)
+        return review_stage.parse_response(response, strict_issue_format=strict_issue_format)
     except review_stage.InvalidReviewResponse as error:
         raise InvalidModelResponse(str(error)) from error
+
+
+def recover_review_issues(chunk, raw, text, response):
+    if response.get("stopReason") != "end_turn":
+        return None
+    content = response.get("output", {}).get("message", {}).get("content", [])
+    output = "".join(block.get("text") or "" for block in content).strip()
+    match = re.fullmatch(r"<<<MARKDOWN>>>[ \t]*\r?\n(.*)", output, re.DOTALL)
+    if not match:
+        return None
+    markdown = re.sub(r"\r?\n<<<END>>>[ \t]*$", "", match[1])
+    if "<<<" in markdown:
+        return None
+    try:
+        validate_review_result(chunk, raw, {"markdown": markdown, "issues": []})
+    except InvalidModelResponse:
+        return None
+    request = model_input(text)
+    request["inferenceConfig"]["maxTokens"] = min(
+        request["inferenceConfig"]["maxTokens"], MAX_ISSUE_RECOVERY_TOKENS,
+    )
+    request["additionalModelRequestFields"]["reasoningConfig"] = {
+        "type": "enabled", "maxReasoningEffort": "low",
+    }
+    request["messages"].append({"role": "assistant", "content": content})
+    request["messages"].append({
+        "role": "user", "content": [{"text": review_stage.ISSUE_RECOVERY_PROMPT}],
+    })
+    try:
+        continuation = bedrock.converse(
+            modelId=os.environ["MODEL_ID"], serviceTier={"type": "flex"}, **request,
+        )
+    except ClientError as error:
+        if error.response["Error"]["Code"] in RETRYABLE_ERRORS:
+            raise RetryLater(str(error)) from error
+        raise
+    log_bedrock_usage(
+        continuation, operation="issue_repair", source_id=source_id_for_chunk(chunk),
+        service_tier="flex", max_output_tokens=request["inferenceConfig"]["maxTokens"],
+        reasoning_effort="low",
+    )
+    issue_text = "".join(
+        block.get("text") or ""
+        for block in continuation.get("output", {}).get("message", {}).get("content", [])
+    ).strip()
+    if not issue_text.startswith("<<<ISSUES>>>") or not issue_text.endswith("<<<END>>>"):
+        return None
+    combined = {
+        "stopReason": continuation.get("stopReason"),
+        "output": {"message": {"content": [{"text": output + "\n" + issue_text}]}},
+    }
+    try:
+        return parse_review_response(combined, strict_issue_format=True)
+    except (InvalidModelResponse, ValueError, KeyError, TypeError):
+        return None
 
 
 def save_contents_only(chunk, raw, provenance):
@@ -1096,9 +1153,20 @@ def analyze(message):
                 except InvalidModelResponse as error:
                     if not review_stage:
                         raise
-                    logger.warning("Retrying malformed review as split for %s: %s",
-                                   chunk["key"], error)
-                    split_requested = True
+                    recovered = recover_review_issues(chunk, raw, text, response)
+                    if recovered is None:
+                        logger.warning("Retrying malformed review as split for %s: %s",
+                                       chunk["key"], error)
+                        split_requested = True
+                    else:
+                        logger.info("Recovered missing review issue section for %s", chunk["key"])
+                        save_review_result(chunk, raw, recovered, response, extra_issues=[{
+                            "description": (
+                                "The review omitted its issues section and required a separate "
+                                "recovery request. Human review of this fragment is required."
+                            ),
+                            "quote": "",
+                        }])
             if split_requested:
                 result, extra_issue = split_review_with_fallback(chunk, raw)
                 save_review_result(chunk, raw, result, response, extra_issues=[extra_issue])

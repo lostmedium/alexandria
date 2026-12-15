@@ -470,6 +470,133 @@ class ReviewTest(unittest.TestCase):
         report = json.loads(self.s3.objects[("reviewed", item["metadata"]["report-key"])]["body"])
         self.assertIn("split", report["issues"][-1]["description"])
         self.assertNotIn(b"```json\n{", item["body"])
+        self.assertEqual(len(self.bedrock.calls), 1)
+
+    def test_missing_issue_section_is_recovered_without_splitting(self):
+        self.enable_review()
+        transfer.transfer(self.manifest_key)
+        message = self.sqs.messages["analyze"][0]
+        primary = self.response(markdown="### Topic\n\nReviewed detail.")
+        primary["output"]["message"]["content"][0]["text"] = (
+            "<<<MARKDOWN>>>\n### Topic\n\nReviewed detail.\n<<<END>>>"
+        )
+        primary["output"]["message"]["content"].insert(0, {
+            "reasoningContent": {"reasoningText": {"text": "Reasoning", "signature": "signed"}},
+        })
+        continuation = self.response()
+        continuation["output"]["message"]["content"][0]["text"] = (
+            "<<<ISSUES>>>\nNONE\n<<<END>>>"
+        )
+        with patch.object(self.bedrock, "converse", side_effect=[primary, continuation]) as converse, \
+                patch.object(transfer, "split_review") as split_review, \
+                self.assertLogs(transfer.logger, "INFO") as logs:
+            transfer.analyze(message)
+
+        self.assertEqual(converse.call_count, 2)
+        split_review.assert_not_called()
+        item = self.s3.objects[("reviewed", message["chunk"]["key"])]
+        self.assertEqual(item["body"].decode().strip(), "### Topic\n\nReviewed detail.")
+        report = json.loads(self.s3.objects[("reviewed", item["metadata"]["report-key"])]["body"])
+        self.assertEqual(len(report["issues"]), 1)
+        self.assertIn("Human review", report["issues"][0]["description"])
+        self.assertEqual(converse.call_args.kwargs["messages"][1]["role"], "assistant")
+        self.assertEqual(converse.call_args.kwargs["inferenceConfig"]["maxTokens"], 16000)
+        self.assertEqual(converse.call_args.kwargs["additionalModelRequestFields"]["reasoningConfig"],
+                 {"type": "enabled", "maxReasoningEffort": "low"})
+        self.assertEqual(converse.call_args.kwargs["messages"][1]["content"],
+                         primary["output"]["message"]["content"])
+        self.assertIn("BedrockUsage stage=review operation=issue_repair", "\n".join(logs.output))
+        self.assertIn("reasoning_effort=low", "\n".join(logs.output))
+        self.assertIn("Recovered missing review issue section", "\n".join(logs.output))
+
+    def test_recovered_issues_are_checked_and_retained(self):
+        self.enable_review()
+        transfer.transfer(self.manifest_key)
+        message = self.sqs.messages["analyze"][0]
+        primary = self.response()
+        primary["output"]["message"]["content"][0]["text"] = (
+            "<<<MARKDOWN>>>\n### Topic\n\nReviewed detail."
+        )
+        continuation = self.response()
+        continuation["output"]["message"]["content"][0]["text"] = (
+            "<<<ISSUES>>>\n<<<ISSUE>>>\nCheck the source.\n<<<QUOTE>>>\n"
+            "Reviewed detail.\n<<<END ISSUE>>>\n<<<END>>>"
+        )
+        issues = [{"description": "Check the source.", "quote": "Reviewed detail."}]
+        with patch.object(self.bedrock, "converse", side_effect=[primary, continuation]), \
+            patch.object(transfer, "check_review_issues", return_value=(list(issues), [])) as check, \
+                patch.object(transfer, "split_review") as split_review:
+            transfer.analyze(message)
+
+        check.assert_called_once()
+        self.assertEqual(check.call_args.args[1], issues)
+        split_review.assert_not_called()
+        item = self.s3.objects[("reviewed", message["chunk"]["key"])]
+        report = json.loads(self.s3.objects[("reviewed", item["metadata"]["report-key"])]["body"])
+        self.assertEqual(report["issues"][0], issues[0])
+        self.assertIn("Human review", report["issues"][-1]["description"])
+
+    def test_malformed_recovered_issues_fall_back_to_split(self):
+        self.enable_review()
+        transfer.transfer(self.manifest_key)
+        message = self.sqs.messages["analyze"][0]
+        primary = self.response()
+        primary["output"]["message"]["content"][0]["text"] = (
+            "<<<MARKDOWN>>>\n### Topic\n\nReviewed detail."
+        )
+        continuation = self.response()
+        continuation["output"]["message"]["content"][0]["text"] = (
+            "<<<ISSUES>>>\n<<<ISSUE>>>\nMissing quote.\n<<<END>>>"
+        )
+        with patch.object(self.bedrock, "converse", side_effect=[primary, continuation]), \
+                patch.object(transfer, "split_review", return_value={
+                    "markdown": "### Topic\n\nSplit review.", "issues": [],
+                }) as split_review:
+            transfer.analyze(message)
+
+        split_review.assert_called_once()
+        item = self.s3.objects[("reviewed", message["chunk"]["key"])]
+        report = json.loads(self.s3.objects[("reviewed", item["metadata"]["report-key"])]["body"])
+        self.assertIn("split", report["issues"][-1]["description"])
+
+    def test_incomplete_issue_continuations_are_rejected(self):
+        self.enable_review()
+        transfer.transfer(self.manifest_key)
+        chunk = self.sqs.messages["analyze"][0]["chunk"]
+        raw, text, _ = transfer.read_chunk(chunk)
+        primary = self.response()
+        primary["output"]["message"]["content"][0]["text"] = (
+            "<<<MARKDOWN>>>\n### Topic\n\nReviewed detail."
+        )
+        for issue_text, stop_reason in (
+            ("<<<ISSUES>>>\nNONE", "end_turn"),
+            ("<<<ISSUES>>>\nNONE\n<<<END>>>", "max_tokens"),
+            ("<<<ISSUES>>>\nNONE\n<<<\n<<<END>>>", "end_turn"),
+            ("<<<ISSUES>>>\n<<<ISSUE>>>\nMissing quote.\n<<<END>>>", "end_turn"),
+        ):
+            with self.subTest(issue_text=issue_text, stop_reason=stop_reason):
+                continuation = self.response()
+                continuation["stopReason"] = stop_reason
+                continuation["output"]["message"]["content"][0]["text"] = issue_text
+                with patch.dict(os.environ, {"MAX_OUTPUT_TOKENS": "64000"}), \
+                    patch.object(self.bedrock, "converse", return_value=continuation) as converse:
+                    self.assertIsNone(transfer.recover_review_issues(chunk, raw, text, primary))
+                self.assertEqual(converse.call_args.kwargs["inferenceConfig"]["maxTokens"], 16384)
+
+    def test_issue_recovery_retries_bedrock_throttling(self):
+        self.enable_review()
+        transfer.transfer(self.manifest_key)
+        chunk = self.sqs.messages["analyze"][0]["chunk"]
+        raw, text, _ = transfer.read_chunk(chunk)
+        primary = self.response()
+        primary["output"]["message"]["content"][0]["text"] = (
+            "<<<MARKDOWN>>>\n### Topic\n\nReviewed detail."
+        )
+        error = ClientError({"Error": {"Code": "ThrottlingException", "Message": "busy"}},
+                            "Converse")
+        with patch.object(self.bedrock, "converse", side_effect=error):
+            with self.assertRaises(transfer.RetryLater):
+                transfer.recover_review_issues(chunk, raw, text, primary)
 
     def test_invalid_saved_review_is_replaced_by_a_new_model_response(self):
         self.enable_review()

@@ -355,9 +355,17 @@ evidence remain flagged for human review. Invalid issue checks are retried once,
 then, for multiple issues, retried in two smaller groups. If a group still fails,
 its unchecked issues remain flagged for human review and the failure is logged;
 flagged output can still be published. Malformed review Markdown or missing
-markers is retried as split reviews at safe draft boundaries; successful split
-reviews are flagged for human completeness and boundary checks. If a valid split
-review cannot be produced, the already-validated analyzed draft is retained and
+markers is retried as split reviews at safe draft boundaries. For a Flex review
+with valid Markdown but no issues section, the worker first makes one Flex
+continuation request for the missing section. It preserves the original review,
+checks any recovered issues as usual, and falls back to split review if the
+continuation is incomplete or malformed. Recovered reviews remain flagged for
+human review, even if the continuation reports no issues. The continuation uses
+low reasoning and allows at most 16,384 output tokens, including reasoning,
+without changing the primary review limit or the reasoning used for issue checks.
+This additional request incurs token charges and does not guarantee a saving.
+Successful split reviews are flagged for human completeness and boundary checks.
+If a valid split review cannot be produced, the already-validated analyzed draft is retained and
 published with a human-review warning rather than sending the chunk to the DLQ.
 Cleared issues and their evidence are retained in the versioned report as
 `resolved_issues`. The check can still make mistakes.
@@ -373,13 +381,17 @@ unsupported claim.
 
 The Analyze Lambda writes one `BedrockUsage` log event for each returned
 Bedrock response. Events identify the stage (`analysis` or `review`), operation
-(`primary`, `issue_check` or `split_repair`), service tier, model, reasoning
-effort, output-token limit, stop reason and input/output/total token counts.
+(`primary`, `issue_check`, `issue_repair` or `split_repair`), service tier,
+model, reasoning effort, output-token limit, stop reason and input/output/total
+token counts.
 `source_id` is a stable hash for grouping calls from the same PDF without
 logging its name or content. Batch responses are logged when their results are
 read. `BedrockUsageMissing` means the response did not contain usage data;
 `ModelCacheHit` events show calls avoided by cached results. These logs report
-tokens, not dollars.
+tokens, not dollars. Configure an AWS Budget filtered to Amazon Bedrock for
+actual and forecast spending alerts. Budgets are not a real-time spending cap;
+to stop new Flex analysis calls, disable the analyze queue trigger as described
+in [Running manually](#running-manually).
 
 In CloudWatch Logs Insights, select the Analyze Lambda log group and run:
 
