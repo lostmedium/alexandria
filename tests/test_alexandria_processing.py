@@ -125,7 +125,7 @@ class ProcessingTest(unittest.TestCase):
             processing.split_handler(source_event, None)
 
     def run_convert(self, key, text):
-        with patch.object(processing.pymupdf4llm, "to_markdown", return_value=text), \
+        with patch.object(processing.pymupdf.Document, "to_markdown", return_value=text), \
              patch.dict(os.environ, {"DESTINATION_BUCKET": "markdown"}):
             processing.convert_handler(self.object_event("parts", key), None)
 
@@ -336,7 +336,7 @@ class ProcessingTest(unittest.TestCase):
             self.run_split(source_event)
             return "# Superseded\n"
 
-        with patch.object(processing.pymupdf4llm, "to_markdown", side_effect=retry_split), \
+        with patch.object(processing.pymupdf.Document, "to_markdown", side_effect=retry_split), \
              patch.dict(os.environ, {"DESTINATION_BUCKET": "markdown"}):
             processing.convert_handler(self.object_event("parts", old_part), None)
             processing.convert_handler(old_event, None)
@@ -438,7 +438,7 @@ class ProcessingTest(unittest.TestCase):
                 raise TimeoutError("test did not release conversion")
             return "# Old\n"
 
-        with patch.object(processing.pymupdf4llm, "to_markdown", side_effect=extract), \
+        with patch.object(processing.pymupdf.Document, "to_markdown", side_effect=extract), \
              patch.dict(os.environ, {"DESTINATION_BUCKET": "markdown"}):
             old_worker = threading.Thread(target=convert)
             old_worker.start()
@@ -479,7 +479,7 @@ class ProcessingTest(unittest.TestCase):
             except Exception as error:
                 errors.append(error)
 
-        with patch.object(processing.pymupdf4llm, "to_markdown", side_effect=extract), \
+        with patch.object(processing.pymupdf.Document, "to_markdown", side_effect=extract), \
              patch.dict(os.environ, {"DESTINATION_BUCKET": "markdown"}):
             workers = [threading.Thread(target=convert, args=(key,)) for key in parts]
             for worker in workers:
@@ -496,7 +496,7 @@ class ProcessingTest(unittest.TestCase):
         part = next(name for bucket, name in self.s3.objects if bucket == "parts")
         self.run_convert(part, "# Once\n")
         before = self.s3.objects[("markdown", part[:-4] + ".md")]["version"]
-        with patch.object(processing.pymupdf4llm, "to_markdown") as extract, \
+        with patch.object(processing.pymupdf.Document, "to_markdown") as extract, \
              patch.dict(os.environ, {"DESTINATION_BUCKET": "markdown"}):
             result = processing.convert_handler(self.object_event("parts", part), None)
         extract.assert_not_called()
@@ -519,7 +519,7 @@ class ProcessingTest(unittest.TestCase):
             self.run_split(self.put_pdf("guide.pdf", updated))
         parts = sorted(key for bucket, key in self.s3.objects if bucket == "parts")
         self.assertEqual(self.s3.objects[("parts", parts[0])]["body"], original_bytes)
-        with patch.object(processing.pymupdf4llm, "to_markdown", return_value="# Updated\n") as extract, \
+        with patch.object(processing.pymupdf.Document, "to_markdown", return_value="# Updated\n") as extract, \
              patch.dict(os.environ, {"DESTINATION_BUCKET": "markdown"}), \
              self.assertLogs(processing.logger, "INFO") as logs:
             for part in parts:
@@ -557,7 +557,7 @@ class ProcessingTest(unittest.TestCase):
                 item = self.s3.objects[("parts", part)]
                 self.s3.put_object("parts", part, item["body"], "application/pdf", item["metadata"])
                 with patch.object(processing, attribute, value), \
-                     patch.object(processing.pymupdf4llm, "to_markdown",
+                     patch.object(processing.pymupdf.Document, "to_markdown",
                                   return_value="# Changed\n") as extract, \
                      patch.dict(os.environ, {"DESTINATION_BUCKET": "markdown"}):
                     processing.convert_handler(self.object_event("parts", part), None)
@@ -637,7 +637,7 @@ class ProcessingTest(unittest.TestCase):
             return cached
 
         with patch.object(processing, "read_conversion_cache", side_effect=replace), \
-             patch.object(processing.pymupdf4llm, "to_markdown") as extract, \
+             patch.object(processing.pymupdf.Document, "to_markdown") as extract, \
              patch.dict(os.environ, {"DESTINATION_BUCKET": "markdown"}):
             processing.convert_handler(self.object_event("parts", part), None)
         extract.assert_not_called()
@@ -652,7 +652,7 @@ class ProcessingTest(unittest.TestCase):
         state = self.coordination.state(source)
         sqs = Mock()
         with patch.object(processing, "sqs", sqs), \
-             patch.object(processing.pymupdf4llm, "to_markdown") as extract, \
+             patch.object(processing.pymupdf.Document, "to_markdown") as extract, \
              patch.dict(os.environ, {"DESTINATION_BUCKET": "markdown"}):
             with self.coordination.locked(f"{source}:convert:{generation}:{number}"):
                 result = processing.convert_handler(self.object_event("parts", part), None)
@@ -715,7 +715,7 @@ class ProcessingTest(unittest.TestCase):
             page.insert_image(pymupdf.Rect(72, 100, 172, 200), pixmap=pixmap)
             original = pdf.tobytes()
         with pymupdf.open(stream=original) as source:
-            expected = processing.pymupdf4llm.to_markdown(
+            expected = processing.pymupdf.Document.to_markdown(
                 source, show_progress=False, table_strategy="lines", ignore_images=True,
             )
         self.run_split(self.put_pdf("guide.pdf", original))

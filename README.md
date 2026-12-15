@@ -127,8 +127,8 @@ PDFs are split into parts of at most 25 pages using PyMuPDF. Since conversion
 intentionally ignores images, the splitter removes image payloads from each
 temporary part before uploading it and saves the part with compression. Searchable
 text and vector elements are retained, but image content is not extracted.
-Parts convert in parallel using pymupdf4llm's native text/table extraction, with
-ML layout analysis and OCR disabled.
+Parts convert in parallel using PyMuPDF 2.2's `Document.to_markdown` native
+text/table extraction, with ML layout analysis and OCR disabled.
 Validated conversions are cached for up to 365 days in a separate private,
 versioned conversion-cache bucket, outside intermediate cleanup and 60-day
 expiry. Cache identity includes the exact PDF-part bytes, PyMuPDF and

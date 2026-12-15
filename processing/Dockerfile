@@ -1,4 +1,4 @@
-# pymupdf4llm 2.1 is pinned in requirements.txt; update both when upgrading.
+# PyMuPDF 2.2 is pinned in requirements.txt; update both when upgrading.
 FROM public.ecr.aws/lambda/python:3.13
 
 COPY processing/requirements.txt .

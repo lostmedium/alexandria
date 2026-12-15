@@ -401,7 +401,7 @@ def convert_handler(event, context):
                         logger.info("Opened PDF part %s in %.1f seconds", key, time.monotonic() - started)
                         started = time.monotonic()
                         logger.info("Extracting Markdown from %s", key)
-                        text = pymupdf4llm.to_markdown(document, **CONVERSION_OPTIONS)
+                        text = document.to_markdown(**CONVERSION_OPTIONS)
                         logger.info(
                             "Extracted Markdown from %s in %.1f seconds",
                             key, time.monotonic() - started,
