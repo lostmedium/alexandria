@@ -46,6 +46,13 @@ CONTENT_FILTER_ISSUE = {
     ),
     "quote": "",
 }
+ISSUE_RECOVERY_WARNING = {
+    "description": (
+        "The review omitted its issues section and required a separate recovery request. "
+        "Human review of this fragment is required."
+    ),
+    "quote": "",
+}
 
 SYSTEM_PROMPT = """You are a senior AWS technical writer. Turn this extracted documentation
 fragment into concise, accurate foundation notes for an expert-level guide.
@@ -765,7 +772,7 @@ def parse_review_response(response, *, strict_issue_format=False):
         raise InvalidModelResponse(str(error)) from error
 
 
-def recover_review_issues(chunk, raw, text, response):
+def review_markdown_without_issue_section(chunk, raw, response):
     if response.get("stopReason") != "end_turn":
         return None
     content = response.get("output", {}).get("message", {}).get("content", [])
@@ -780,6 +787,15 @@ def recover_review_issues(chunk, raw, text, response):
         validate_review_result(chunk, raw, {"markdown": markdown, "issues": []})
     except InvalidModelResponse:
         return None
+    return markdown
+
+
+def recover_review_issues(chunk, raw, text, response):
+    markdown = review_markdown_without_issue_section(chunk, raw, response)
+    if markdown is None:
+        return None
+    content = response.get("output", {}).get("message", {}).get("content", [])
+    output = "".join(block.get("text") or "" for block in content).strip()
     request = model_input(text)
     request["inferenceConfig"]["maxTokens"] = min(
         request["inferenceConfig"]["maxTokens"], MAX_ISSUE_RECOVERY_TOKENS,
@@ -1103,6 +1119,14 @@ def analyze(message):
                     validate_review_result(chunk, raw, result)
                 except InvalidModelResponse as error:
                     logger.warning("Retrying invalid saved review for %s: %s", chunk["key"], error)
+                    recovered = recover_review_issues(chunk, raw, text, response)
+                    if recovered is not None:
+                        save_review_result(
+                            chunk, raw, recovered, response,
+                            extra_issues=[ISSUE_RECOVERY_WARNING],
+                        )
+                        complete(message)
+                        return
                 else:
                     cached = save_review_result(chunk, raw, result, response)
                     write_model_cache(chunk, cached)
@@ -1160,13 +1184,10 @@ def analyze(message):
                         split_requested = True
                     else:
                         logger.info("Recovered missing review issue section for %s", chunk["key"])
-                        save_review_result(chunk, raw, recovered, response, extra_issues=[{
-                            "description": (
-                                "The review omitted its issues section and required a separate "
-                                "recovery request. Human review of this fragment is required."
-                            ),
-                            "quote": "",
-                        }])
+                        save_review_result(
+                            chunk, raw, recovered, response,
+                            extra_issues=[ISSUE_RECOVERY_WARNING],
+                        )
             if split_requested:
                 result, extra_issue = split_review_with_fallback(chunk, raw)
                 save_review_result(chunk, raw, result, response, extra_issues=[extra_issue])
@@ -1233,6 +1254,7 @@ def analyze_batch(message):
     failed = []
     split = []
     checks = []
+    issue_repairs = []
     for page in s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=output_prefix):
         for obj in page.get("Contents", []):
             if not obj["Key"].endswith(".jsonl.out"):
@@ -1281,7 +1303,23 @@ def analyze_batch(message):
                                 )
                                 continue
                             if review_stage:
-                                parsed = parse_review_response(record["modelOutput"])
+                                try:
+                                    parsed = parse_review_response(record["modelOutput"])
+                                except InvalidModelResponse:
+                                    if review_markdown_without_issue_section(
+                                        chunk, raw, record["modelOutput"],
+                                    ) is None:
+                                        raise
+                                    data = json.dumps(
+                                        record["modelOutput"], sort_keys=True,
+                                    ).encode()
+                                    digest = hashlib.sha256(data).hexdigest()
+                                    s3.put_object(
+                                        Bucket=bucket, Key=f"review-check/{digest}.json", Body=data,
+                                        ContentType="application/json",
+                                    )
+                                    issue_repairs.append((chunk, digest))
+                                    continue
                                 validate_review_result(chunk, raw, parsed)
                                 if parsed["issues"]:
                                     data = json.dumps(record["modelOutput"], sort_keys=True).encode()
@@ -1329,10 +1367,20 @@ def analyze_batch(message):
                 "review_result_sha256": digest,
             }),
         )
+    for chunk, digest in issue_repairs:
+        sqs.send_message(
+            QueueUrl=os.environ["ANALYZE_QUEUE_URL"],
+            MessageBody=json.dumps({
+                "run": message["run"], "manifest_key": message["manifest_key"],
+                "manifest_version": message["manifest_version"], "chunk": chunk,
+                "review_result_sha256": digest,
+            }),
+        )
     ready = False
     deferred = (
         {chunk["key"] for chunk in split}
         | {chunk["key"] for chunk, _ in checks}
+        | {chunk["key"] for chunk, _ in issue_repairs}
     )
     for chunk in chunks:
         if chunk["key"] in deferred:

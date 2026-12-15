@@ -363,7 +363,10 @@ continuation is incomplete or malformed. Recovered reviews remain flagged for
 human review, even if the continuation reports no issues. The continuation uses
 low reasoning and allows at most 16,384 output tokens, including reasoning,
 without changing the primary review limit or the reasoning used for issue checks.
-This additional request incurs token charges and does not guarantee a saving.
+Batch reviews with valid Markdown but a missing issues section save their original
+response and use the same continuation, avoiding a full primary-review retry.
+Recovered results are not written to the primary review cache. This additional
+request incurs token charges and does not guarantee a saving.
 Successful split reviews are flagged for human completeness and boundary checks.
 If a valid split review cannot be produced, the already-validated analyzed draft is retained and
 published with a human-review warning rather than sending the chunk to the DLQ.

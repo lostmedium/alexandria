@@ -489,6 +489,7 @@ class ReviewTest(unittest.TestCase):
         )
         with patch.object(self.bedrock, "converse", side_effect=[primary, continuation]) as converse, \
                 patch.object(transfer, "split_review") as split_review, \
+            patch.object(transfer, "write_model_cache") as write_model_cache, \
                 self.assertLogs(transfer.logger, "INFO") as logs:
             transfer.analyze(message)
 
@@ -499,6 +500,7 @@ class ReviewTest(unittest.TestCase):
         report = json.loads(self.s3.objects[("reviewed", item["metadata"]["report-key"])]["body"])
         self.assertEqual(len(report["issues"]), 1)
         self.assertIn("Human review", report["issues"][0]["description"])
+        write_model_cache.assert_not_called()
         self.assertEqual(converse.call_args.kwargs["messages"][1]["role"], "assistant")
         self.assertEqual(converse.call_args.kwargs["inferenceConfig"]["maxTokens"], 16000)
         self.assertEqual(converse.call_args.kwargs["additionalModelRequestFields"]["reasoningConfig"],
@@ -508,6 +510,17 @@ class ReviewTest(unittest.TestCase):
         self.assertIn("BedrockUsage stage=review operation=issue_repair", "\n".join(logs.output))
         self.assertIn("reasoning_effort=low", "\n".join(logs.output))
         self.assertIn("Recovered missing review issue section", "\n".join(logs.output))
+
+    def test_issue_section_recovery_rejects_malformed_markdown(self):
+        self.enable_review()
+        chunk = self.chunks[0]
+        raw = self.s3.objects[("analyzed", chunk["key"])]["body"]
+        response = self.response(markdown="### Topic\n\n```json\n{")
+        response["output"]["message"]["content"][0]["text"] = (
+            "<<<MARKDOWN>>>\n### Topic\n\n```json\n{\n<<<END>>>"
+        )
+
+        self.assertIsNone(transfer.review_markdown_without_issue_section(chunk, raw, response))
 
     def test_recovered_issues_are_checked_and_retained(self):
         self.enable_review()
@@ -1062,6 +1075,59 @@ class ReviewTest(unittest.TestCase):
         transfer.analyze(self.sqs.messages["analyze"][1])
         transfer.analyze(self.sqs.messages["analyze"][2])
         self.assertEqual(transfer.verify(self.manifest_key)["chunks"], 101)
+
+    def test_batch_missing_issue_section_reuses_review_response(self):
+        for number in range(4, 101):
+            body = f"Source {number}".encode()
+            digest = hashlib.sha256(body).hexdigest()
+            key = f"{self.prefix}revision-r__generation-g__part-000001-chunk-{number:06d}-{digest}.md"
+            version = self.s3.put_object("staging", key, body, "text/markdown")["VersionId"]
+            self.chunks.append({"key": key, "version_id": version, "sha256": digest})
+        self.publish_manifest()
+        self.enable_review()
+        result = transfer.transfer(self.manifest_key)
+        message = self.sqs.messages["batch-queue"][0]
+        with self.assertRaises(transfer.RetryLater):
+            transfer.analyze_batch(message)
+
+        job_id = hashlib.sha256(f"{message['run']}\n{message['offset']}".encode()).hexdigest()
+        missing_issues = self.response()
+        missing_issues["output"]["message"]["content"][0]["text"] = (
+            "<<<MARKDOWN>>>\n### Topic\n\nReviewed detail.\n<<<END>>>"
+        )
+        records = [json.dumps({
+            "recordId": str(index),
+            "modelOutput": missing_issues if index == 0 else self.response(),
+        }) for index in range(100)]
+        self.s3.put_object(
+            "batch", f"jobs/{job_id}/output/input.jsonl.out",
+            "\n".join(records).encode(), "application/jsonl",
+        )
+        self.batch.status = "Completed"
+        transfer.analyze_batch(message)
+
+        [pending] = self.sqs.messages["analyze"]
+        self.assertIn("review_result_sha256", pending)
+        self.assertEqual(self.dynamodb.items[(result["run"], "RUN")]["done"]["N"], "99")
+        self.bedrock.response = self.response()
+        self.bedrock.response["output"]["message"]["content"][0]["text"] = (
+            "<<<ISSUES>>>\nNONE\n<<<END>>>"
+        )
+        with patch.object(transfer, "invoke_model") as invoke_model, \
+            patch.object(transfer, "write_model_cache") as write_model_cache:
+            transfer.analyze(pending)
+
+        invoke_model.assert_not_called()
+        write_model_cache.assert_not_called()
+        self.assertEqual(len(self.bedrock.calls), 1)
+        self.assertEqual(
+            self.bedrock.calls[0]["messages"][1]["content"],
+            missing_issues["output"]["message"]["content"],
+        )
+        item = self.s3.objects[("reviewed", pending["chunk"]["key"])]
+        report = json.loads(self.s3.objects[("reviewed", item["metadata"]["report-key"])]["body"])
+        self.assertTrue(any("Human review" in issue["description"] for issue in report["issues"]))
+        self.assertEqual(transfer.verify(self.manifest_key)["status"], "verified")
 
     def test_batch_defers_flagged_result_to_flex_issue_check(self):
         for number in range(4, 101):
