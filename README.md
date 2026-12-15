@@ -675,8 +675,10 @@ Run local tests with `python -m unittest discover -s tests`.
 
 ```mermaid
 flowchart TD
-    A[PDF sources and RSS feeds] --> B[Download Lambda]
-    B --> C[(Downloads bucket: PDFs)]
+  A[PDF catalog table and RSS feeds] --> B[Download Lambda]
+  B -->|RSS date changed; PDF hash unchanged| UN[Advance lastupdate only]
+  B -->|PDF bytes changed| CL[Cleanup current parts, Markdown and chunks]
+  CL --> C[(Downloads bucket: PDFs)]
     C -->|S3 event and SQS| D[Split PDF]
     D --> E[(Parts bucket: PDF parts)]
     E -->|S3 event and SQS| F[Convert to Markdown]
@@ -686,6 +688,7 @@ flowchart TD
     I -->|Completion marker and SQS| J[Stage completed PDF]
     J --> K[(Staging bucket: chunks and manifest)]
     K -->|Manifest event and SQS| L[Transfer: select pending chunks]
+    L -. Existing result or exact cache hit skips inference .-> T
     L -->|Complete groups of 100| M[Batch queue and worker]
     M --> N[(Batch bucket: input JSONL)]
     N --> O[Bedrock Nova 2 Lite: batch]
@@ -694,11 +697,12 @@ flowchart TD
     L -->|Remaining 0–99| R[Flex queue and worker]
     R --> S[Bedrock Nova 2 Lite: Flex]
     S --> Q
-    Q --> T[(Analyzed bucket: edited Markdown chunks)]
+    Q --> T[(Analyzed bucket: chunks and analysis cache)]
     T --> U[Verify all manifest chunks]
     U -->|Complete| V[(Analyzed bucket: verified manifest)]
     V -->|Manifest event and SQS| Y[Review: select pending chunks and staged source]
     K -->|Version-pinned source chunks| Y
+    Y -. Exact review cache hit skips inference .-> RC
     Y -->|Complete groups of 100| RB[Review batch queue and worker]
     RB --> RI[(Review batch bucket: input JSONL)]
     RI --> RM[Bedrock Nova 2 Lite: batch, medium thinking]
@@ -708,15 +712,25 @@ flowchart TD
     RF --> RN[Bedrock Nova 2 Lite: Flex, medium thinking]
     RN --> RV
     RV -->|Truncated: split and retry with Flex| RF
-    RV --> RC[(Reviewed bucket: chunks and reports)]
+    RV -->|Missing issues: continue with low thinking| RLOW[Flex continuation: low thinking]
+    RLOW --> RV
+    RV -->|Reported issues| RIC[Issue-resolution check: Flex, medium thinking]
+    RIC --> RC[(Reviewed bucket: chunks, reports and review cache)]
+    RV -->|No issues to check| RC
+    RC -. Exact review cache hit skips inference .-> RV
     RC --> RU[Verify all manifest chunks]
     RU -->|Complete| Z[(Reviewed bucket: verified manifest)]
     Z -->|Manifest event and SQS| W[Assemble chunks in order]
     W --> X[(Output bucket: complete Markdown)]
     X -->|S3 object-created event| UP[Upload Lambda]
-    PT[(PDF table: Query only)] --> UP
+    PT[(PDF catalog table: Query only)] --> UP
     GS[(GitHub token secret)] --> UP
     UP --> GH[Papyrus: scrolls and topic README]
+    TR[(DynamoDB tracking: generations, leases, parts and model runs)]
+    D -. generation and lease state .-> TR
+    H -. completed-part state .-> TR
+    J -. readiness checks .-> TR
+    L -. analysis and review run state .-> TR
 ```
 
 The analyzed bucket contains the Nova-edited chunks under their staged keys.
