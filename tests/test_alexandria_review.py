@@ -480,6 +480,10 @@ class ReviewTest(unittest.TestCase):
         primary["output"]["message"]["content"][0]["text"] = (
             "<<<MARKDOWN>>>\n### Topic\n\nReviewed detail.\n<<<END>>>"
         )
+        primary["output"]["message"]["content"][0].update({
+            "toolAddition": {"name": "metadata"},
+            "toolRemoval": {"name": "metadata"},
+        })
         primary["output"]["message"]["content"].insert(0, {
             "reasoningContent": {"reasoningText": {"text": "Reasoning", "signature": "signed"}},
         })
@@ -502,11 +506,12 @@ class ReviewTest(unittest.TestCase):
         self.assertIn("Human review", report["issues"][0]["description"])
         write_model_cache.assert_not_called()
         self.assertEqual(converse.call_args.kwargs["messages"][1]["role"], "assistant")
+        self.assertEqual(converse.call_args.kwargs["messages"][1]["content"], [{
+            "text": "<<<MARKDOWN>>>\n### Topic\n\nReviewed detail.\n<<<END>>>",
+        }])
         self.assertEqual(converse.call_args.kwargs["inferenceConfig"]["maxTokens"], 16000)
         self.assertEqual(converse.call_args.kwargs["additionalModelRequestFields"]["reasoningConfig"],
                  {"type": "enabled", "maxReasoningEffort": "low"})
-        self.assertEqual(converse.call_args.kwargs["messages"][1]["content"],
-                         primary["output"]["message"]["content"])
         self.assertIn("BedrockUsage stage=review operation=issue_repair", "\n".join(logs.output))
         self.assertIn("reasoning_effort=low", "\n".join(logs.output))
         self.assertIn("Recovered missing review issue section", "\n".join(logs.output))

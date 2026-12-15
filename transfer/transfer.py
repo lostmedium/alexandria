@@ -803,7 +803,7 @@ def recover_review_issues(chunk, raw, text, response):
     request["additionalModelRequestFields"]["reasoningConfig"] = {
         "type": "enabled", "maxReasoningEffort": "low",
     }
-    request["messages"].append({"role": "assistant", "content": content})
+    request["messages"].append({"role": "assistant", "content": [{"text": output}]})
     request["messages"].append({
         "role": "user", "content": [{"text": review_stage.ISSUE_RECOVERY_PROMPT}],
     })
