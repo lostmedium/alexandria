@@ -681,7 +681,9 @@ flowchart TD
   CL --> C[(Downloads bucket: PDFs)]
     C -->|S3 event and SQS| D[Split PDF]
     D --> E[(Parts bucket: PDF parts)]
-    E -->|S3 event and SQS| F[Convert to Markdown]
+    E -->|S3 event and SQS| F[Convert to Markdown; cache hit skips extraction]
+    F -. Validated conversion reuse .-> FC[(Conversion cache bucket)]
+    FC -. Content-addressed lookup .-> F
     F --> G[(Markdown bucket)]
     G -->|S3 event and SQS| H[Chunk Markdown]
     H --> I[(Chunks bucket)]
@@ -712,7 +714,7 @@ flowchart TD
     RF --> RN[Bedrock Nova 2 Lite: Flex, medium thinking]
     RN --> RV
     RV -->|Truncated: split and retry with Flex| RF
-    RV -->|Missing issues: continue with low thinking| RLOW[Flex continuation: low thinking]
+    RV -->|Missing issues: continue with low thinking| RLOW[Nova 2 Lite Flex continuation: low thinking]
     RLOW --> RV
     RV -->|Reported issues| RIC[Issue-resolution check: Flex, medium thinking]
     RIC --> RC[(Reviewed bucket: chunks, reports and review cache)]
