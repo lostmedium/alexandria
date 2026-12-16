@@ -16,16 +16,17 @@ staging publishes that PDF's manifest.
 ## Deployment
 
 The CDK app deploys to `us-east-2` using the `lukach` bootstrap qualifier.
-ZIP functions use Python 3.15; the processing image uses Python 3.14.
+Application ZIP functions use Python 3.15; the processing image uses Python 3.14.
+CDK-generated S3 notification handlers use Python 3.13.
 The processing dependencies are listed separately in
 `processing/requirements.txt`; they cannot yet be installed on Python 3.15
 because ONNX Runtime has no compatible distribution.
-Deployment requires Python 3.15, the AWS CDK CLI, AWS credentials, and a running
-Docker daemon for the processing images. Create a Python 3.15 environment and
+Deployment requires Python 3.14, the AWS CDK CLI, AWS credentials, and a running
+Docker daemon for the processing images. Create a Python 3.14 environment and
 install the dependencies, then deploy:
 
 ```sh
-python3.15 -m venv .venv
+python3.14 -m venv .venv
 . .venv/bin/activate
 python -m pip install -r requirements.txt
 cdk deploy AlexandriaDynamodbStack AlexandriaCoordinationStack \
@@ -676,9 +677,13 @@ processing a new version, including a manual upload. Old queued events are
 ignored. A failed download leaves the prior staging manifest intact, while the
 old PDF version is blocked from being processed as a new update.
 
-Run tests with `python -m unittest discover -s tests` after installing the
-processing dependencies. The full suite cannot yet run in the Python 3.15
-environment.
+Install the processing dependencies and run the tests in the Python 3.14
+environment:
+
+```sh
+python -m pip install -r processing/requirements.txt
+python -m unittest discover -s tests
+```
 
 ## Data flow
 
