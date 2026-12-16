@@ -26,7 +26,7 @@ class DownloadStackTest(unittest.TestCase):
         ))
         template.has_resource_properties("AWS::Lambda::Function", {
             "Handler": "download.lambda_handler",
-            "Runtime": "python3.13",
+            "Runtime": "python3.15",
             "Architectures": ["arm64"],
             "Timeout": 900,
             "MemorySize": 512,

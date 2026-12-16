@@ -27,7 +27,7 @@ class AlexandriaCleanupStack(Stack):
         cleanup = lambda_.Function(
             self, "CleanupFunction",
             function_name=cleanup_function_name,
-            runtime=lambda_.Runtime.PYTHON_3_13,
+            runtime=lambda_.Runtime.PYTHON_3_15,
             architecture=lambda_.Architecture.ARM_64,
             handler="cleanup.lambda_handler",
             code=lambda_.Code.from_asset(

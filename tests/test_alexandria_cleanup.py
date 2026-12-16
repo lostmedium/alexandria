@@ -95,6 +95,7 @@ class CleanupStackTest(unittest.TestCase):
         template = Template.from_stack(stack)
         template.has_resource_properties("AWS::Lambda::Function", {
             "Handler": "cleanup.lambda_handler", "FunctionName": "Download-PdfCleanup",
+            "Runtime": "python3.15",
             "MemorySize": 128,
             "Environment": {"Variables": {
                 "PARTS_BUCKET": {"Fn::ImportValue": Match.any_value()},

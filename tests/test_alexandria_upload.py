@@ -205,6 +205,7 @@ class UploadStackTest(unittest.TestCase):
         })
         template.has_resource_properties("AWS::Lambda::Function", {
             "Handler": "upload.lambda_handler", "ReservedConcurrentExecutions": 1,
+            "Runtime": "python3.15",
             "Timeout": 900, "DeadLetterConfig": Match.object_like({"TargetArn": Match.any_value()}),
         })
         template.has_resource_properties("Custom::S3BucketNotifications", {

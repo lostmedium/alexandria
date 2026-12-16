@@ -42,7 +42,7 @@ class AlexandriaUploadStack(Stack):
         )
         upload = lambda_.Function(
             self, "UploadFunction",
-            runtime=lambda_.Runtime.PYTHON_3_13,
+            runtime=lambda_.Runtime.PYTHON_3_15,
             architecture=lambda_.Architecture.ARM_64,
             handler="upload.lambda_handler",
             code=lambda_.Code.from_asset(

@@ -799,6 +799,10 @@ class TransferStackTest(unittest.TestCase):
             coordination_table=coordination.table, coordination_layer=coordination.layer,
         )
         template = Template.from_stack(stack)
+        for handler in ("transfer_handler", "analyze_handler", "batch_handler", "verify_handler"):
+            template.has_resource_properties("AWS::Lambda::Function", {
+                "Handler": f"transfer.{handler}", "Runtime": "python3.15",
+            })
         resources = template.to_json()["Resources"]
         verify_policy = next(value for key, value in resources.items()
                              if key.startswith("VerifyFunctionServiceRoleDefaultPolicy"))

@@ -132,7 +132,7 @@ class AlexandriaTransferStack(Stack):
             )
             function = lambda_.Function(
                 self, f"{name}Function",
-                runtime=lambda_.Runtime.PYTHON_3_13,
+                runtime=lambda_.Runtime.PYTHON_3_15,
                 architecture=lambda_.Architecture.ARM_64,
                 handler=handler.replace("transfer.", "transfer.transfer.") if review_mode else handler,
                 code=lambda_.Code.from_asset(

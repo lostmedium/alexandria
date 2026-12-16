@@ -1226,6 +1226,10 @@ class ReviewStackTest(unittest.TestCase):
             coordination_table=coordination.table, coordination_layer=coordination.layer,
         )
         template = Template.from_stack(stack)
+        for handler in ("transfer_handler", "analyze_handler", "batch_handler", "verify_handler"):
+            template.has_resource_properties("AWS::Lambda::Function", {
+                "Handler": f"transfer.transfer.{handler}", "Runtime": "python3.15",
+            })
         template.has_resource_properties("AWS::Lambda::Function", {
             "Handler": "transfer.transfer.batch_handler",
             "MemorySize": 512,

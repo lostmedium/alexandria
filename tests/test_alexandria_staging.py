@@ -166,7 +166,7 @@ class StagingStackTest(unittest.TestCase):
         })
         template.resource_count_is("AWS::Events::Rule", 0)
         template.has_resource_properties("AWS::Lambda::Function", {
-            "Handler": "staging.lambda_handler", "Timeout": 900,
+            "Handler": "staging.lambda_handler", "Timeout": 900, "Runtime": "python3.15",
         })
         template.has_resource_properties("AWS::SQS::Queue", {
             "VisibilityTimeout": 5400,

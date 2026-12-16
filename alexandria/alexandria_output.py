@@ -55,7 +55,7 @@ class AlexandriaOutputStack(Stack):
         )
         assemble = lambda_.Function(
             self, "OutputFunction",
-            runtime=lambda_.Runtime.PYTHON_3_13,
+            runtime=lambda_.Runtime.PYTHON_3_15,
             architecture=lambda_.Architecture.ARM_64,
             handler="output.lambda_handler",
             code=lambda_.Code.from_asset(

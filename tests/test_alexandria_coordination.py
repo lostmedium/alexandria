@@ -114,5 +114,5 @@ class CoordinationStackTest(unittest.TestCase):
             ],
         })
         template.has_resource_properties("AWS::Lambda::LayerVersion", {
-            "CompatibleRuntimes": ["python3.13"],
+            "CompatibleRuntimes": ["python3.15"],
         })

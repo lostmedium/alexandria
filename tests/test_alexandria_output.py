@@ -243,7 +243,7 @@ class OutputStackTest(unittest.TestCase):
             "VersioningConfiguration": {"Status": "Enabled"},
         })
         template.has_resource_properties("AWS::Lambda::Function", {
-            "Handler": "output.lambda_handler", "Timeout": 900,
+            "Handler": "output.lambda_handler", "Timeout": 900, "Runtime": "python3.15",
             "MemorySize": 512,
             "EphemeralStorage": {"Size": 512},
         })

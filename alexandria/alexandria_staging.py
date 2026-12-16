@@ -36,7 +36,7 @@ class AlexandriaStagingStack(Stack):
         self.staging_bucket_name = staging.bucket_name
         sync = lambda_.Function(
             self, "StagingSyncFunction",
-            runtime=lambda_.Runtime.PYTHON_3_13,
+            runtime=lambda_.Runtime.PYTHON_3_15,
             architecture=lambda_.Architecture.ARM_64,
             handler="staging.lambda_handler",
             code=lambda_.Code.from_asset(

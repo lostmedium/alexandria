@@ -64,7 +64,7 @@ class AlexandriaDownloadStack(Stack):
 
         download = lambda_.Function(
             self, "DownloadFunction",
-            runtime=lambda_.Runtime.PYTHON_3_13,
+            runtime=lambda_.Runtime.PYTHON_3_15,
             architecture=lambda_.Architecture.ARM_64,
             handler="download.lambda_handler",
             code=lambda_.Code.from_asset(

@@ -26,5 +26,5 @@ class AlexandriaCoordinationStack(Stack):
                 str(Path(__file__).parent.parent / "coordination"),
                 exclude=["__pycache__", "*.pyc"],
             ),
-            compatible_runtimes=[lambda_.Runtime.PYTHON_3_13],
+            compatible_runtimes=[lambda_.Runtime.PYTHON_3_15],
         )
