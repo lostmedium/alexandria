@@ -143,6 +143,81 @@ class DownloadHandlerTest(unittest.TestCase):
         invoke.invoke.assert_not_called()
         table.update_item.assert_not_called()
 
+    def test_manual_download_runs_once_and_can_be_reenabled(self):
+        item = {key: value for key, value in self.item.items()
+                if key not in ("rss", "lastupdate")}
+        item["download_pending"] = True
+        data = b"%PDF-1.7\ncontent"
+        s3, table, invoke = FakeS3(), Mock(), Mock()
+        invoke.invoke.side_effect = lambda **kwargs: {"Payload": io.BytesIO(b"{}")}
+        table.update_item.side_effect = lambda **kwargs: item.update(
+            download_pending=kwargs["ExpressionAttributeValues"][":pending"]
+        )
+        with patch.object(handler, "newest_rss_date") as rss, \
+             patch.object(handler.http, "request", side_effect=lambda *args, **kwargs: response(data)) as get, \
+             patch.object(handler, "s3", s3), \
+             patch.object(handler, "lambda_client", invoke), \
+             patch.dict(os.environ, {"CLEANUP_FUNCTION_NAME": "cleanup"}):
+            handler.process_item(table, "bucket", item)
+            version = s3.head_object("bucket", "guide.pdf")["VersionId"]
+            self.assertFalse(item["download_pending"])
+            handler.process_item(table, "bucket", item)
+            self.assertEqual(get.call_count, 1)
+            item["download_pending"] = True
+            handler.process_item(table, "bucket", item)
+            self.assertEqual(s3.head_object("bucket", "guide.pdf")["VersionId"], version)
+            item["download_pending"] = True
+            data = b"%PDF-1.7\nchanged"
+            handler.process_item(table, "bucket", item)
+
+        self.assertEqual(get.call_count, 3)
+        self.assertFalse(item["download_pending"])
+        self.assertNotEqual(s3.head_object("bucket", "guide.pdf")["VersionId"], version)
+        self.assertEqual(s3.objects[("bucket", "guide.pdf")]["body"], data)
+        self.assertEqual(invoke.invoke.call_count, 2)
+        self.assertEqual(table.update_item.call_count, 3)
+        self.assertIn("attribute_not_exists(rss)", table.update_item.call_args.kwargs["ConditionExpression"])
+        rss.assert_not_called()
+
+    def test_manual_failure_stays_pending_and_invalid_flag_is_reported(self):
+        item = {key: value for key, value in self.item.items()
+                if key not in ("rss", "lastupdate")}
+        item["download_pending"] = True
+        table = Mock()
+        s3 = Mock()
+        s3.head_object.return_value = {"VersionId": "old"}
+        with patch.object(handler, "s3", s3), \
+             patch.object(handler, "download_pdf", side_effect=OSError("download failed")):
+            with self.assertRaisesRegex(OSError, "download failed"):
+                handler.process_item(table, "bucket", item)
+        self.assertTrue(item["download_pending"])
+        table.update_item.assert_not_called()
+
+        s3.head_object.return_value = {"VersionId": "old", "Metadata": {"sha256": "0" * 64}}
+        s3.upload_file.side_effect = OSError("upload failed")
+        invoke = Mock()
+        invoke.invoke.return_value = {"Payload": io.BytesIO(b"{}")}
+        with patch.object(handler, "s3", s3), \
+             patch.object(handler.http, "request", return_value=response(b"%PDF-1.7\ncontent")), \
+             patch.object(handler, "lambda_client", invoke), \
+             patch.dict(os.environ, {"CLEANUP_FUNCTION_NAME": "cleanup"}):
+            with self.assertRaisesRegex(OSError, "upload failed"):
+                handler.process_item(table, "bucket", item)
+        self.assertTrue(item["download_pending"])
+        table.update_item.assert_not_called()
+
+        for value in (None, "true", 1):
+            with self.subTest(value=value):
+                item["download_pending"] = value
+                with self.assertRaisesRegex(ValueError, "boolean download_pending"):
+                    handler.process_item(table, "bucket", item)
+
+    def test_rss_takes_precedence_over_manual_flag(self):
+        item = dict(self.item, download_pending=False)
+        with patch.object(handler, "newest_rss_date", return_value="TBD") as rss:
+            handler.process_item(Mock(), "bucket", item)
+        rss.assert_called_once_with(item["rss"])
+
     def test_identical_pdf_preserves_version_and_state_with_or_without_metadata(self):
         data = b"%PDF-1.7\nsame content"
         for metadata in ({}, {"sha256": hashlib.sha256(data).hexdigest()}):

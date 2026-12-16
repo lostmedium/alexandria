@@ -8,7 +8,7 @@ analysis with its staged source and writes verified results to a reviewed bucket
 It assembles the reviewed chunks into one Markdown chapter per PDF in an output
 bucket, then uploads it to the `lostmedium/papyrus` GitHub repository.
 
-The downloader checks each PDF's RSS feed daily at 00:00 UTC. S3 events and SQS
+The downloader checks RSS feeds and pending manual PDFs daily at 00:00 UTC. S3 events and SQS
 queues start processing when a PDF is uploaded. Staging runs after all parts of
 that PDF have been chunked, rather than on a schedule. Analysis runs after
 staging publishes that PDF's manifest.
@@ -91,7 +91,7 @@ For example, add the IAM user guide with these string attributes:
 }
 ```
 
-Each `rss` must be an RSS 2.0 feed with dated items. The downloader compares
+For RSS sources, each `rss` must be an RSS 2.0 feed with dated items. The downloader compares
 the latest `pubDate` with `lastupdate`. If they differ, it downloads and validates
 the PDF at `link`, then compares its SHA-256 with the stored PDF. Identical bytes
 log `PdfContentUnchanged` and update `lastupdate` without cleanup, upload or new
@@ -104,6 +104,15 @@ source key and uploads under `fname`. It updates `lastupdate` only after the
 upload succeeds or unchanged content is confirmed.
 The downloader can also be invoked manually with an empty event
 (`{}`).
+
+For a source without RSS, omit `rss` and `lastupdate` and instead add the
+DynamoDB Boolean attribute `"download_pending": true`. The downloader checks
+the PDF once and sets `download_pending` to `false` after a successful upload or
+an unchanged-content comparison. Set it back to `true` after reviewing the
+source to check it on the next run. Failed checks remain pending for retry.
+Wait for an in-progress check to finish before re-enabling it. Manual and RSS
+records can coexist; a record with `rss` uses RSS mode. A manual record must
+always have a Boolean `download_pending` value.
 
 Each record must also have a nonempty string `topic`, used to group the PDF's
 `name` in the papyrus README. Add `topic` to existing records before enabling
@@ -689,8 +698,8 @@ python -m unittest discover -s tests
 
 ```mermaid
 flowchart TD
-  A[PDF catalog table and RSS feeds] --> B[Download Lambda]
-  B -->|RSS date changed; PDF hash unchanged| UN[Advance lastupdate only]
+  A[PDF catalog table and RSS feeds or manual requests] --> B[Download Lambda]
+  B -->|PDF hash unchanged| UN[Advance RSS date or clear manual request]
   B -->|PDF bytes changed| CL[Cleanup current parts, Markdown and chunks]
   CL --> C[(Downloads bucket: PDFs)]
     C -->|S3 event and SQS| D[Split PDF]

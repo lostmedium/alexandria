@@ -98,10 +98,19 @@ def stored_pdf_hash(bucket, key, head):
 
 
 def process_item(table, bucket, item):
-    date = newest_rss_date(item["rss"])
-    if date == item.get("lastupdate"):
-        logger.info("No update for %s", item["sk"])
-        return
+    manual = "rss" not in item
+    if manual:
+        pending = item.get("download_pending")
+        if not isinstance(pending, bool):
+            raise ValueError(f"Manual PDF requires boolean download_pending: {item['sk']}")
+        if not pending:
+            logger.info("No manual download pending for %s", item["sk"])
+            return
+    else:
+        date = newest_rss_date(item["rss"])
+        if date == item.get("lastupdate"):
+            logger.info("No update for %s", item["sk"])
+            return
 
     key = item["fname"]
     source = coordination.source_id(key)
@@ -142,12 +151,23 @@ def process_item(table, bucket, item):
                     str(path), bucket, key,
                     ExtraArgs={"ContentType": "application/pdf", "Metadata": {"sha256": digest}},
                 )
-        table.update_item(
-            Key={"pk": item["pk"], "sk": item["sk"]},
-            UpdateExpression="SET lastupdate = :date",
-            ConditionExpression="attribute_exists(pk) AND attribute_exists(sk)",
-            ExpressionAttributeValues={":date": date},
-        )
+        if manual:
+            table.update_item(
+                Key={"pk": item["pk"], "sk": item["sk"]},
+                UpdateExpression="SET download_pending = :pending",
+                ConditionExpression=(
+                    "attribute_exists(pk) AND attribute_exists(sk) "
+                    "AND attribute_not_exists(rss) AND download_pending = :requested"
+                ),
+                ExpressionAttributeValues={":pending": False, ":requested": True},
+            )
+        else:
+            table.update_item(
+                Key={"pk": item["pk"], "sk": item["sk"]},
+                UpdateExpression="SET lastupdate = :date",
+                ConditionExpression="attribute_exists(pk) AND attribute_exists(sk)",
+                ExpressionAttributeValues={":date": date},
+            )
     logger.info("Checked %s", item["sk"])
 
 
