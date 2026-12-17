@@ -75,7 +75,7 @@ class OutputTest(unittest.TestCase):
             self.addCleanup(change.stop)
         environment = patch.dict(os.environ, {
             "ANALYZED_BUCKET": "analyzed", "STAGING_BUCKET": "staging",
-            "REVIEWED_BUCKET": "reviewed", "OUTPUT_BUCKET": "output",
+            "REVIEWED_BUCKET": "reviewed", "OUTPUT_BUCKET": "output", "QUEUE_URL": "queue-url",
         })
         environment.start()
         self.addCleanup(environment.stop)
@@ -86,13 +86,14 @@ class OutputTest(unittest.TestCase):
         )["VersionId"]
 
     def event(self, version):
-        return {"Records": [{"body": json.dumps({"Records": [{"s3": {"object": {
+        return {"Records": [{"messageId": "message", "receiptHandle": "receipt",
+                             "body": json.dumps({"Records": [{"s3": {"object": {
             "key": quote_plus(self.manifest_key), "versionId": version,
         }}}]})}]}
 
     def test_assembles_versioned_chunks_in_order_without_generated_text(self):
         result = output.lambda_handler(self.event(self.version), None)
-        self.assertEqual(result, [{"status": "assembled", "key": "guides/a.pdf.md", "chunks": 3}])
+        self.assertEqual(result, {"batchItemFailures": []})
         item = self.s3.objects[("output", "guides/a.pdf.md")]
         self.assertEqual(item["body"], b"## AWS Example\n\n### First\n\nOne.\n\n### Second\n\nTwo.\n")
         self.assertEqual(item["metadata"]["manifest-version"], self.version)
@@ -185,6 +186,15 @@ class OutputTest(unittest.TestCase):
         self.assertEqual(output.lambda_handler({"source_key": self.source_key}, None)["status"],
                          "assembled")
 
+    def test_busy_lock_defers_queue_message(self):
+        with patch.object(output, "assemble", side_effect=self.coordination.LockBusy("busy")), \
+             patch.object(output, "sqs") as sqs:
+            result = output.lambda_handler(self.event(self.version), None)
+        self.assertEqual(result, {"batchItemFailures": [{"itemIdentifier": "message"}]})
+        sqs.change_message_visibility.assert_called_once_with(
+            QueueUrl="queue-url", ReceiptHandle="receipt", VisibilityTimeout=30,
+        )
+
     def test_assembly_reads_manifest_version_not_newer_chunk(self):
         chunk = self.chunks[2]
         self.s3.put_object("reviewed", chunk["key"], b"newer", "text/markdown")
@@ -196,17 +206,17 @@ class OutputTest(unittest.TestCase):
         self.s3.put_object("output", "guides/a.pdf.md", b"existing", "text/markdown")
         self.s3.put_object("analyzed", self.manifest_key, b"new", "application/json")
         self.assertEqual(output.lambda_handler(self.event(self.version), None),
-                         [{"status": "superseded"}])
+                         {"batchItemFailures": []})
         self.assertEqual(self.s3.objects[("output", "guides/a.pdf.md")]["body"], b"existing")
 
     def test_stale_manifest_events_do_not_replace_output(self):
         self.s3.put_object("output", "guides/a.pdf.md", b"existing", "text/markdown")
         old = self.version
         self.version = self.publish_manifest()
-        self.assertEqual(output.lambda_handler(self.event(old), None), [{"status": "superseded"}])
+        self.assertEqual(output.lambda_handler(self.event(old), None), {"batchItemFailures": []})
         self.s3.put_object("staging", self.manifest_key, b"new", "application/json")
         self.assertEqual(output.lambda_handler(self.event(self.version), None),
-                         [{"status": "superseded"}])
+                         {"batchItemFailures": []})
         self.assertEqual(self.s3.objects[("output", "guides/a.pdf.md")]["body"], b"existing")
 
     def test_invalid_chunk_preserves_previous_output(self):
@@ -246,6 +256,14 @@ class OutputStackTest(unittest.TestCase):
             "Handler": "output.lambda_handler", "Timeout": 900, "Runtime": "python3.15",
             "MemorySize": 512,
             "EphemeralStorage": {"Size": 512},
+        })
+        template.has_resource_properties("AWS::Lambda::EventSourceMapping", {
+            "FunctionResponseTypes": ["ReportBatchItemFailures"],
+        })
+        template.has_resource_properties("AWS::IAM::Policy", {
+            "PolicyDocument": {"Statement": Match.array_with([
+                Match.object_like({"Action": Match.array_with(["sqs:ChangeMessageVisibility"])}),
+            ])},
         })
         template.has_resource_properties("AWS::SQS::Queue", {
             "VisibilityTimeout": 5400,

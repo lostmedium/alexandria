@@ -25,7 +25,7 @@ class AlexandriaStack(Stack):
             assumed_by = _iam.WebIdentityPrincipal(provider.open_id_connect_provider_arn).with_conditions(
                 {
                     "StringLike": {
-                        "token.actions.githubusercontent.com:sub": "repo:lostmedium/alexandria:*"
+                        "token.actions.githubusercontent.com:sub": "repo:lostmedium@350078760/alexandria@1467546228:*"
                     }
                 }
             )

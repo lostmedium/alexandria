@@ -32,6 +32,7 @@ lambda_client = boto3.client(
     "lambda", config=Config(read_timeout=900, retries={"total_max_attempts": 1}),
 )
 PAGE_LIMIT = 25
+SPLIT_TIME_BUFFER_MS = 120000
 CHUNK_LIMIT = 15000
 CONVERSION_OPTIONS = {
     "show_progress": False, "table_strategy": "lines", "ignore_images": True,
@@ -163,12 +164,6 @@ def split_handler(event, context):
         version = obj.get("versionId") or "null"
         filename = key.rsplit("/", 1)[-1][:-4]
         source_id = coordination.source_id(key)
-        generation = coordination.generation_id(f"{version}:{uuid.uuid4()}")
-        metadata = {
-            "source-key": base64.b64encode(key.encode()).decode(),
-            "source-version": base64.b64encode(version.encode()).decode(),
-            "generation": generation,
-        }
         with coordination.locked(f"{source_id}:split", wait_seconds=0):
             with coordination.locked(source_id):
                 if current_version(bucket, key) != version:
@@ -182,12 +177,22 @@ def split_handler(event, context):
                     publish_completion(source_id, state)
                     logger.info("Already split %s", key)
                     continue
-                coordination.put_state(
-                    source_id, status="preparing", source_key=key,
-                    version=version, generation=generation,
-                )
-                coordination.clear_parts(source_id)
-                cleanup(key)
+                if state and state.get("status") == "splitting" and \
+                        state.get("version") == version and "next_part" in state:
+                    generation = state["generation"]
+                else:
+                    generation = coordination.generation_id(f"{version}:{uuid.uuid4()}")
+                    coordination.put_state(
+                        source_id, status="preparing", source_key=key,
+                        version=version, generation=generation,
+                    )
+                    coordination.clear_parts(source_id)
+                    cleanup(key)
+            metadata = {
+                "source-key": base64.b64encode(key.encode()).decode(),
+                "source-version": base64.b64encode(version.encode()).decode(),
+                "generation": generation,
+            }
             with workdir() as directory:
                 source = directory / "source.pdf"
                 download(bucket, key, source, etag=etag, version=version)
@@ -203,53 +208,97 @@ def split_handler(event, context):
                                 current_version(bucket, key) != version:
                             logger.info("Discarding superseded split %s", key)
                             continue
-                        coordination.put_state(
-                            source_id, status="splitting", source_key=key, version=version,
-                            generation=generation, revision=revision_id, expected=expected,
-                        )
-                    image_xrefs = {
-                        xref for xref in range(1, document.xref_length())
-                        if document.xref_get_key(xref, "Subtype") == ("name", "/Image")
-                    }
-                    remaining_images = set(image_xrefs)
-                    for page in document:
-                        for xref in {image[0] for image in page.get_images(full=True)} \
-                                & remaining_images:
-                            page.delete_image(xref)
-                            remaining_images.remove(xref)
-                        if not remaining_images:
-                            break
-                    if image_xrefs - remaining_images:
-                        logger.info(
-                            "Removed %d image payloads from %s",
-                            len(image_xrefs - remaining_images), key,
-                        )
-                    if remaining_images:
-                        logger.info(
-                            "Found %d unreferenced image objects in %s",
-                            len(remaining_images), key,
-                        )
-                    for index, start in enumerate(range(0, document.page_count, PAGE_LIMIT), 1):
-                        part_path = directory / "part.pdf"
-                        with pymupdf.open() as part:
-                            part.insert_pdf(
-                                document, from_page=start,
-                                to_page=min(start + PAGE_LIMIT, document.page_count) - 1,
+                        if state["status"] == "preparing":
+                            state = {
+                                "status": "splitting", "source_key": key, "version": version,
+                                "generation": generation, "revision": revision_id,
+                                "expected": expected, "next_part": 1,
+                            }
+                            coordination.put_state(source_id, **state)
+                        elif state["revision"] != revision_id or state["expected"] != expected:
+                            raise ValueError(f"Split checkpoint does not match PDF: {key}")
+                        next_part = int(state["next_part"])
+                        if not 1 <= next_part <= expected + 1:
+                            raise ValueError(f"Invalid split checkpoint for {key}: {next_part}")
+                    removed_images = set()
+                    processed_resources = set()
+                    replacement = None
+                    for index in range(next_part, expected + 1):
+                        if context is not None and \
+                                context.get_remaining_time_in_millis() <= SPLIT_TIME_BUFFER_MS:
+                            sqs.send_message(
+                                QueueUrl=os.environ["QUEUE_URL"],
+                                MessageBody=event["Records"][0]["body"],
                             )
-                            part.save(part_path, garbage=4, deflate=True, no_new_id=True)
+                            logger.info("Continuing split %s from part %d", key, index)
+                            return
+                        start = (index - 1) * PAGE_LIMIT
+                        part_key = (
+                            f"{filename}/source-{source_id}__revision-{revision_id}"
+                            f"__generation-{generation}__part-{index:06d}.pdf"
+                        )
+                        part_path = directory / "part.pdf"
+                        exists = False
+                        if index == next_part:
+                            try:
+                                existing = s3.head_object(Bucket=destination, Key=part_key)
+                            except ClientError as error:
+                                if error.response["Error"]["Code"] not in (
+                                    "404", "NoSuchKey", "NotFound",
+                                ):
+                                    raise
+                            else:
+                                if any(existing.get("Metadata", {}).get(k) != v
+                                       for k, v in metadata.items()):
+                                    raise ValueError(f"Split part metadata mismatch: {part_key}")
+                                exists = True
+                        if not exists:
+                            end = min(start + PAGE_LIMIT, document.page_count)
+                            for page_number in range(start, end):
+                                page = document[page_number]
+                                resource_type, resource = document.xref_get_key(
+                                    page.xref, "Resources",
+                                )
+                                if resource_type == "xref" and resource in processed_resources:
+                                    continue
+                                image_xrefs = {
+                                    image[0] for image in page.get_images(full=True)
+                                } - removed_images
+                                if image_xrefs and replacement is None:
+                                    page = document[0]
+                                    placeholder = pymupdf.Pixmap(
+                                        pymupdf.csGRAY, (0, 0, 1, 1), 1,
+                                    )
+                                    placeholder.clear_with()
+                                    replacement = page.insert_image(page.rect, pixmap=placeholder)
+                                    document.update_stream(page.get_contents()[-1], b" ")
+                                    removed_images.add(replacement)
+                                for xref in image_xrefs:
+                                    document.xref_copy(replacement, xref)
+                                removed_images.update(image_xrefs)
+                                if resource_type == "xref":
+                                    processed_resources.add(resource)
+                            with pymupdf.open() as part:
+                                part.insert_pdf(
+                                    document, from_page=start, to_page=end - 1,
+                                )
+                                part.save(part_path, garbage=4, deflate=True, no_new_id=True)
                         with coordination.locked(source_id):
                             state = coordination.state(source_id)
                             if not state or state.get("generation") != generation or \
                                     current_version(bucket, key) != version:
                                 logger.info("Discarding superseded split %s", key)
                                 break
-                            s3.upload_file(
-                                str(part_path), destination,
-                                f"{filename}/source-{source_id}__revision-{revision_id}"
-                                f"__generation-{generation}__part-{index:06d}.pdf",
-                                ExtraArgs={"ContentType": "application/pdf", "Metadata": metadata},
-                            )
-                        part_path.unlink()
+                            if not exists:
+                                s3.upload_file(
+                                    str(part_path), destination, part_key,
+                                    ExtraArgs={
+                                        "ContentType": "application/pdf", "Metadata": metadata,
+                                    },
+                                )
+                            coordination.put_state(source_id, **{**state, "next_part": index + 1})
+                        if not exists:
+                            part_path.unlink()
                     else:
                         with coordination.locked(source_id):
                             state = coordination.state(source_id)

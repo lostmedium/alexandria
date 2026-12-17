@@ -35,6 +35,13 @@ cdk deploy AlexandriaDynamodbStack AlexandriaCoordinationStack \
   AlexandriaOutputStack AlexandriaUploadStack
 ```
 
+If CDK reports that the jsii package cache has insecure permissions, disable
+the cache for the current terminal before running `cdk diff` or `cdk deploy`:
+
+```sh
+export JSII_RUNTIME_PACKAGE_CACHE=disabled
+```
+
 Deploy outside the download schedule. The cleanup, staging, transfer, review and output
 stacks must be ready before the downloader runs. The `pdf` table is retained when its stack is
 deleted; handle any retained table before creating a replacement with the same
@@ -141,8 +148,9 @@ When a PDF is overwritten, events from older versions are skipped rather than
 processing them as the replacement.
 
 PDFs are split into parts of at most 25 pages using PyMuPDF. Since conversion
-intentionally ignores images, the splitter removes image payloads from each
-temporary part before uploading it and saves the part with compression. Searchable
+intentionally ignores images, the splitter replaces each part's referenced
+image payloads in the temporary source before creating compressed parts; shared
+images are replaced only once per invocation. Searchable
 text and vector elements are retained, but image content is not extracted.
 Parts convert in parallel using PyMuPDF 2.2's `Document.to_markdown` native
 text/table extraction, with ML layout analysis and OCR disabled.
@@ -166,7 +174,7 @@ new PDF version to rebuild them.
 This fast path uses line-based table detection to retain text in shaded boxes; it
 can render such boxes as tables and can differ from ML layout extraction on
 complex page layouts.
-The Split worker uses 10 GB of memory for faster large-document splitting, and
+The Split worker uses 1 GB of memory, and
 conversion concurrency is capped at 10 jobs to keep large uploads from
 overwhelming the processing workers.
 Each uploaded part can convert and chunk while the splitter prepares later
@@ -190,10 +198,11 @@ chunks bucket:   My guide/source-<source-key-hash>__revision-<pdf-hash>__generat
 The source-key hash distinguishes same-named PDFs from different paths. The
 revision hash is SHA-256 of the PDF bytes; identical PDFs have the same revision
 hash. The generation hash is SHA-256 of the source S3 version ID and a unique
-split-attempt identifier. Retrying an interrupted split starts a fresh generation
-and clears partial outputs, so in-flight results from the failed attempt cannot
-publish into the retry, even for the same PDF version. Duplicate events for an
-already-split version reuse its generation. The chunk hash is SHA-256 of the
+split-attempt identifier. The splitter checkpoints each uploaded part and resumes
+the same generation after interruption; it schedules a continuation before the
+Lambda timeout. A new PDF version starts a fresh generation and clears partial
+outputs. Interrupted generations created before checkpointing are restarted once.
+Duplicate events for an already-split version reuse its generation. The chunk hash is SHA-256 of the
 entire chunk, including provenance.
 
 Parts and Markdown retain the original source key as base64-encoded object
@@ -656,6 +665,7 @@ visibility timeout, and sends messages to its own dead-letter queue after 100
 unsuccessful receives. Processing messages encountering a busy lease or a split
 that is still being initialized retry after 30 seconds using SQS partial batch
 failures, rather than waiting for the normal 90-minute visibility timeout.
+Output messages also defer for 30 seconds when the source lease is busy.
 Unexpected processing errors also use SQS partial batch failures and retry after
 the configured `RETRY_VISIBILITY` (60 seconds by default; 300 seconds for batch
 analysis). Configured failure limits move repeated failures to their dead-letter
@@ -669,8 +679,8 @@ DynamoDB lease. Splitting also uses a separate per-source split lease to exclude
 duplicate splitters, but releases the source lease while downloading and preparing
 parts, acquiring it again for each upload and the final ready transition.
 The splitter waits up to 30 seconds for the source lease at these transitions;
-if it remains busy, the split message is deferred and the next attempt starts
-a new generation.
+if it remains busy, the split message is deferred and the next attempt resumes
+the current checkpoint.
 Completion is checked both by the last chunk and by the splitter, so parts that
 finish chunking before the splitter marks the generation ready cannot cause premature or missed
 staging. Conversion uses a separate per-part lease during extraction, then briefly

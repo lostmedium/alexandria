@@ -305,7 +305,7 @@ class ProcessingTest(unittest.TestCase):
             if holder is not None:
                 holder.join(5)
 
-    def test_failed_split_retry_invalidates_inflight_conversion_of_same_pdf_version(self):
+    def test_failed_split_retry_preserves_completed_parts_and_chunks(self):
         with pymupdf.open() as pdf:
             pdf.new_page()
             pdf.new_page()
@@ -329,21 +329,100 @@ class ProcessingTest(unittest.TestCase):
         source = self.coordination.source_id("guide.pdf")
         old_generation = self.coordination.state(source)["generation"]
         item = self.s3.objects[("parts", old_part)]
-        self.s3.put_object("parts", old_part, item["body"] + b"\n",
-                           "application/pdf", item["metadata"])
-
-        def retry_split(*args, **kwargs):
+        with patch.object(processing, "PAGE_LIMIT", 1):
             self.run_split(source_event)
-            return "# Superseded\n"
-
-        with patch.object(processing.pymupdf.Document, "to_markdown", side_effect=retry_split), \
-             patch.dict(os.environ, {"DESTINATION_BUCKET": "markdown"}):
-            processing.convert_handler(self.object_event("parts", old_part), None)
+        with patch.dict(os.environ, {"DESTINATION_BUCKET": "markdown"}):
             processing.convert_handler(old_event, None)
+        self.assertEqual(self.coordination.state(source)["generation"], old_generation)
+        self.assertEqual(self.coordination.completed_parts(source, old_generation), 1)
+        self.assertEqual(self.s3.objects[("parts", old_part)]["version"], item["version"])
+        self.assertTrue(any(bucket == "chunks" for bucket, _ in self.s3.objects))
+        self.assertEqual(self.coordination.state(source)["status"], "ready")
+
+    def test_split_continues_before_timeout_without_repeating_completed_part(self):
+        with pymupdf.open() as pdf:
+            pdf.new_page()
+            pdf.new_page()
+            source_event = self.put_pdf("guide.pdf", pdf.tobytes())
+        context = Mock()
+        context.get_remaining_time_in_millis.side_effect = [500000, 100000]
+        with patch.object(processing, "PAGE_LIMIT", 1), \
+             patch.object(processing, "sqs") as sqs, \
+             patch.dict(os.environ, {"DESTINATION_BUCKET": "parts"}):
+            result = processing.split_handler(source_event, context)
+            self.assertEqual(result, {"batchItemFailures": []})
+            sqs.send_message.assert_called_once_with(
+                QueueUrl="queue-url", MessageBody=source_event["Records"][0]["body"],
+            )
+            source = self.coordination.source_id("guide.pdf")
+            state = self.coordination.state(source)
+            self.assertEqual(state["next_part"], 2)
+            part = next(name for bucket, name in self.s3.objects if bucket == "parts")
+            version = self.s3.objects[("parts", part)]["version"]
+            processing.split_handler(source_event, None)
+        self.assertEqual(self.coordination.state(source)["generation"], state["generation"])
+        self.assertEqual(self.coordination.state(source)["status"], "ready")
+        self.assertEqual(self.s3.objects[("parts", part)]["version"], version)
+        self.assertEqual(sum(bucket == "parts" for bucket, _ in self.s3.objects), 2)
+
+    def test_split_recovers_part_uploaded_before_checkpoint_failure(self):
+        with pymupdf.open() as pdf:
+            pdf.new_page()
+            source_event = self.put_pdf("guide.pdf", pdf.tobytes())
+        put_state = self.coordination.put_state
+
+        def fail_checkpoint(source, **values):
+            if values.get("next_part") == 2:
+                raise RuntimeError("checkpoint failed")
+            put_state(source, **values)
+
+        with patch.object(self.coordination, "put_state", side_effect=fail_checkpoint):
+            with self.assertRaisesRegex(RuntimeError, "checkpoint failed"):
+                self.run_split(source_event)
+        part = next(name for bucket, name in self.s3.objects if bucket == "parts")
+        version = self.s3.objects[("parts", part)]["version"]
+        self.run_split(source_event)
+        self.assertEqual(self.s3.objects[("parts", part)]["version"], version)
+        self.assertEqual(self.coordination.state(self.coordination.source_id("guide.pdf"))[
+            "status"], "ready")
+
+    def test_split_continuation_does_not_resume_a_replaced_version(self):
+        with pymupdf.open() as pdf:
+            pdf.new_page()
+            pdf.new_page()
+            data = pdf.tobytes()
+        old_event = self.put_pdf("guide.pdf", data)
+        context = Mock()
+        context.get_remaining_time_in_millis.side_effect = [500000, 100000]
+        with patch.object(processing, "PAGE_LIMIT", 1), \
+             patch.object(processing, "sqs"), \
+             patch.dict(os.environ, {"DESTINATION_BUCKET": "parts"}):
+            processing.split_handler(old_event, context)
+            source = self.coordination.source_id("guide.pdf")
+            old_generation = self.coordination.state(source)["generation"]
+            new_event = self.put_pdf("guide.pdf", data + b"\n")
+            processing.split_handler(old_event, None)
+            self.assertEqual(self.coordination.state(source)["generation"], old_generation)
+            processing.split_handler(new_event, None)
         self.assertNotEqual(self.coordination.state(source)["generation"], old_generation)
-        self.assertEqual(self.coordination.completed_parts(source, old_generation), 0)
-        self.assertNotIn(("parts", old_part), self.s3.objects)
-        self.assertFalse(any(bucket in ("markdown", "chunks") for bucket, _ in self.s3.objects))
+        self.assertEqual(self.coordination.state(source)["status"], "ready")
+        self.assertTrue(all(old_generation not in name for bucket, name in self.s3.objects
+                            if bucket == "parts"))
+
+    def test_split_continuation_send_failure_is_not_acknowledged(self):
+        with pymupdf.open() as pdf:
+            pdf.new_page()
+            source_event = self.put_pdf("guide.pdf", pdf.tobytes())
+        context = Mock()
+        context.get_remaining_time_in_millis.return_value = 100000
+        with patch.object(processing, "sqs") as sqs, \
+             patch.dict(os.environ, {"DESTINATION_BUCKET": "parts"}):
+            sqs.send_message.side_effect = RuntimeError("queue unavailable")
+            with self.assertRaisesRegex(RuntimeError, "queue unavailable"):
+                processing.split_handler(source_event, context)
+        self.run_split(source_event)
+        self.assertEqual(self.coordination.state(self.coordination.source_id("guide.pdf"))[
+            "status"], "ready")
 
     def test_replacement_between_part_uploads_cannot_finish_old_split(self):
         with pymupdf.open() as pdf:
@@ -747,6 +826,38 @@ class ProcessingTest(unittest.TestCase):
         self.assertIn("> Part: 000001\n", chunk)
         self.assertNotIn(f"> Part: {part}\n", chunk)
 
+    def test_split_removes_shared_image_from_every_part_without_changing_text(self):
+        with pymupdf.open() as pdf:
+            pixmap = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 10, 10))
+            pixmap.clear_with(255)
+            first = pdf.new_page()
+            first.insert_text((72, 72), "First page")
+            image = first.insert_image(pymupdf.Rect(72, 100, 172, 200), pixmap=pixmap)
+            second = pdf.new_page()
+            second.insert_text((72, 72), "Second page")
+            second.insert_image(pymupdf.Rect(72, 100, 172, 200), xref=image)
+            resource_type, resource = pdf.xref_get_key(pdf[0].xref, "Resources")
+            self.assertEqual(resource_type, "xref")
+            pdf.xref_set_key(second.xref, "Resources", resource)
+            source_event = self.put_pdf("guide.pdf", pdf.tobytes())
+        get_images = pymupdf.Page.get_images
+        image_lookups = []
+
+        def track_images(page, *args, **kwargs):
+            image_lookups.append(page.number)
+            return get_images(page, *args, **kwargs)
+
+        with patch.object(processing, "PAGE_LIMIT", 1), \
+             patch.object(pymupdf.Page, "get_images", track_images):
+            self.run_split(source_event)
+        self.assertEqual(image_lookups, [0])
+        parts = sorted(name for bucket, name in self.s3.objects if bucket == "parts")
+        for key, text in zip(parts, ("First page", "Second page"), strict=True):
+            with pymupdf.open(stream=self.s3.objects[("parts", key)]["body"]) as part:
+                self.assertIn(text, part[0].get_text())
+                for image in part[0].get_images(full=True):
+                    self.assertEqual(part.extract_image(image[0])["width"], 1)
+
     def test_native_conversion_keeps_text_inside_shaded_boxes(self):
         with pymupdf.open() as pdf:
             page = pdf.new_page()
@@ -980,6 +1091,7 @@ class ProcessingStackTest(unittest.TestCase):
         template.has_resource_properties("AWS::IAM::Policy", {
             "Roles": [{"Ref": split_role}],
             "PolicyDocument": {"Statement": Match.array_with([
+                Match.object_like({"Action": Match.array_with(["sqs:SendMessage"])}),
                 Match.object_like({
                     "Action": Match.array_with(["s3:PutObject"]),
                     "Resource": {

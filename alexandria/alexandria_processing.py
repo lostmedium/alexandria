@@ -136,6 +136,8 @@ class AlexandriaProcessingStack(Stack):
             bucket.grant_read(function)
             coordination_table.grant_read_write_data(function)
             if name == "Split":
+                queue.grant_send_messages(function)
+                destination.grant_read(function)
                 chunks.grant_put(function)
                 function.add_to_role_policy(iam.PolicyStatement(
                     actions=["lambda:InvokeFunction"],

@@ -72,6 +72,7 @@ class AlexandriaOutputStack(Stack):
                 "STAGING_BUCKET": staging.bucket_name,
                 "OUTPUT_BUCKET": output.bucket_name,
                 "COORDINATION_TABLE": coordination_table.table_name,
+                "QUEUE_URL": queue.queue_url,
             },
         )
         analyzed.grant_read(assemble)
@@ -79,7 +80,9 @@ class AlexandriaOutputStack(Stack):
         staging.grant_read(assemble)
         output.grant_put(assemble)
         coordination_table.grant_read_write_data(assemble)
-        assemble.add_event_source(event_sources.SqsEventSource(queue, batch_size=1))
+        assemble.add_event_source(event_sources.SqsEventSource(
+            queue, batch_size=1, report_batch_item_failures=True,
+        ))
         analyzed.add_event_notification(
             s3.EventType.OBJECT_CREATED,
             notifications.SqsDestination(review_queue),

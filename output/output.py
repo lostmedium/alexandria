@@ -17,6 +17,7 @@ from botocore.config import Config
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 s3 = boto3.client("s3", config=Config(max_pool_connections=16))
+sqs = boto3.client("sqs")
 PROVENANCE = re.compile(r"> (?:Source|Part|Document|Section): .*|> Chunk \d+ of \d+")
 NO_CONTENT = "> **Technical Content:** None in this section."
 
@@ -252,14 +253,22 @@ def assemble(key, version=None):
 def lambda_handler(event, context):
     if "source_key" in event:
         return assemble(manifest_key_for(event["source_key"]))
-    results = []
+    failures = []
     for message in event["Records"]:
-        body = json.loads(message["body"])
-        if body.get("Event") == "s3:TestEvent":
-            continue
-        for record in body["Records"]:
-            obj = record["s3"]["object"]
-            if not obj.get("versionId"):
-                raise ValueError("Reviewed manifest event has no version ID")
-            results.append(assemble(unquote_plus(obj["key"]), obj["versionId"]))
-    return results
+        try:
+            body = json.loads(message["body"])
+            if body.get("Event") == "s3:TestEvent":
+                continue
+            for record in body["Records"]:
+                obj = record["s3"]["object"]
+                if not obj.get("versionId"):
+                    raise ValueError("Reviewed manifest event has no version ID")
+                assemble(unquote_plus(obj["key"]), obj["versionId"])
+        except coordination.LockBusy as error:
+            logger.info("Deferring %s: %s", message["messageId"], error)
+            sqs.change_message_visibility(
+                QueueUrl=os.environ["QUEUE_URL"],
+                ReceiptHandle=message["receiptHandle"], VisibilityTimeout=30,
+            )
+            failures.append({"itemIdentifier": message["messageId"]})
+    return {"batchItemFailures": failures}
