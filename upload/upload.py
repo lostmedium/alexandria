@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import re
+import time
 from urllib.parse import quote, unquote_plus
 
 import boto3
@@ -27,6 +28,12 @@ http = urllib3.PoolManager(
 REPOSITORY = "https://api.github.com/repos/lostmedium/papyrus"
 
 
+class GitHubError(RuntimeError):
+    def __init__(self, method, path, status):
+        super().__init__(f"GitHub {method} {path}: HTTP {status}")
+        self.status = status
+
+
 def github_request(method, path, token, *, raw=False, payload=None, missing_ok=False):
     headers = {
         "Authorization": f"Bearer {token}",
@@ -44,7 +51,7 @@ def github_request(method, path, token, *, raw=False, payload=None, missing_ok=F
     if response.status == 404 and missing_ok:
         return None
     if not 200 <= response.status < 300:
-        raise RuntimeError(f"GitHub {method} {path}: HTTP {response.status}")
+        raise GitHubError(method, path, response.status)
     return response.data if raw else json.loads(response.data)
 
 
@@ -66,7 +73,25 @@ def update_file(path, content, token, branch):
         payload["sha"] = hashlib.sha1(
             f"blob {len(existing)}\0".encode("ascii") + existing
         ).hexdigest()
-    github_request("PUT", endpoint, token, payload=payload)
+    for attempt in range(4):
+        try:
+            github_request("PUT", endpoint, token, payload=payload)
+            break
+        except GitHubError as error:
+            if error.status not in (500, 502, 503, 504) or attempt == 3:
+                raise
+            logger.warning("GitHub update failed for %s: HTTP %s; retrying", path, error.status)
+            time.sleep(2 ** attempt)
+            current = github_request(
+                "GET", endpoint + "?ref=" + quote(branch, safe=""), token,
+                raw=True, missing_ok=True,
+            )
+            if current == content:
+                logger.info("GitHub file was updated despite the error: %s", path)
+                return True
+            if current != existing:
+                logger.error("GitHub file changed after the failed update: %s", path)
+                raise
     logger.info("Updated GitHub file: %s", path)
     return True
 

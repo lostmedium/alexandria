@@ -165,6 +165,56 @@ class UploadTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "HTTP 409"):
             upload.update_file("README.md", b"new", "token", "main")
 
+    @patch.object(upload.time, "sleep")
+    def test_server_error_retries_after_checking_existing_content(self, sleep):
+        self.http.request.side_effect = [
+            Mock(status=200, data=b"old"),
+            Mock(status=500, data=b"error"),
+            Mock(status=200, data=b"old"),
+            Mock(status=200, data=b"{}"),
+        ]
+        self.assertTrue(upload.update_file("README.md", b"new", "token", "main"))
+        self.assertEqual([call.args[0] for call in self.http.request.call_args_list],
+                         ["GET", "PUT", "GET", "PUT"])
+        sleep.assert_called_once_with(1)
+
+    @patch.object(upload.time, "sleep")
+    def test_server_error_after_success_does_not_repeat_write(self, sleep):
+        self.http.request.side_effect = [
+            Mock(status=200, data=b"old"),
+            Mock(status=500, data=b"error"),
+            Mock(status=200, data=b"new"),
+        ]
+        self.assertTrue(upload.update_file("README.md", b"new", "token", "main"))
+        self.assertEqual([call.args[0] for call in self.http.request.call_args_list],
+                         ["GET", "PUT", "GET"])
+
+    @patch.object(upload.time, "sleep")
+    def test_server_error_does_not_overwrite_concurrent_change(self, sleep):
+        self.http.request.side_effect = [
+            Mock(status=200, data=b"old"),
+            Mock(status=500, data=b"error"),
+            Mock(status=200, data=b"other"),
+        ]
+        with self.assertRaisesRegex(RuntimeError, "HTTP 500"):
+            upload.update_file("README.md", b"new", "token", "main")
+        self.assertEqual(self.http.request.call_count, 3)
+
+    @patch.object(upload.time, "sleep")
+    def test_persistent_server_error_fails_after_bounded_retries(self, sleep):
+        self.http.request.side_effect = [
+            Mock(status=404, data=b""),
+            Mock(status=500, data=b"error"), Mock(status=404, data=b""),
+            Mock(status=500, data=b"error"), Mock(status=404, data=b""),
+            Mock(status=500, data=b"error"), Mock(status=404, data=b""),
+            Mock(status=500, data=b"error"),
+        ]
+        with self.assertRaisesRegex(RuntimeError, "HTTP 500"):
+            upload.update_file("README.md", b"new", "token", "main")
+        self.assertEqual([call.args[0] for call in self.http.request.call_args_list],
+                         ["GET", "PUT", "GET", "PUT", "GET", "PUT", "GET", "PUT"])
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 2, 4])
+
     def test_missing_version_and_unexpected_bucket_fail(self):
         event = self.event()
         del event["Records"][0]["s3"]["object"]["versionId"]

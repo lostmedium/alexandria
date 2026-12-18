@@ -511,6 +511,9 @@ bytes and committed only when different. Unchanged chapter files are also
 skipped.
 
 The Lambda runs one invocation at a time to prevent competing upload commits.
+GitHub server errors during a write are retried up to three times with backoff.
+Before retrying, the Lambda checks whether the write already succeeded and
+stops if another change was made to the file.
 Failed asynchronous events retry twice, with an event age limit of six hours;
 exhausted or expired events go to the retained upload dead-letter queue.
 Populate the secret before producing output, and monitor the queue identified
